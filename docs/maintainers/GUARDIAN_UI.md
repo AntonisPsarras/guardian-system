@@ -194,7 +194,7 @@ applies the same order for its wording:
 5. **Adding a key** — whose name is being written, resident/visitor, and who
    would be replaced if the rack is full
 6. **Passage open** — direction
-7. **Elevated** — distinguishing the manual switch from Super Surveillance programs (one named window, or several)
+7. **Elevated** — distinguishing the manual switch from Super Surveillance programs (one named window, or several). With the front door open it warns instead, because five minutes of that is an alarm
 8. **Idle**
 
 ---
@@ -873,7 +873,9 @@ nested page here, and inventing one for this screen alone would have been the
 odd case out.
 
 The screen edits those two helpers through `script.guardian_slot_write`, and
-nothing global. A person here *is* still a key slot — preferences hang off the
+nothing global. The script answers with what it saved or why it did not, and the
+panel shows that; it never writes a key's helper itself (fiftieth pass —
+preflight fails if it does). A person here *is* still a key slot — preferences hang off the
 same slot as their name and their phone — and the panel now also reads
 `hass.user`. Two people in one household hold independent settings, and one
 person's choices never move another person's.

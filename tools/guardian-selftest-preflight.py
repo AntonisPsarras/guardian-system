@@ -91,12 +91,12 @@ FAULTS = [
      'persistent_notification.create'),
 
     ('stale automations.yaml reported healthy', 'automations.yaml',
-     "alias: Guardian - Automations Version 2.33.0",
+     "alias: Guardian - Automations Version 2.34.1",
      "alias: Guardian - Automations Version 2.25.0",
      'automations.yaml'),
 
     ('INSTALL.md merge block gone stale', 'INSTALL.md',
-     "guardian-ui/guardian-panel.js?v=2.33.0",
+     "guardian-ui/guardian-panel.js?v=2.34.1",
      "guardian-ui/guardian-panel.js?v=2.25.0",
      'INSTALL.md'),
 
@@ -240,7 +240,7 @@ FAULTS = [
     # Runs preflight with --config-dir . because this check is about the
     # deployed tree; the repo has the same shape, so it stands in for /config.
     ('a deployed tree where only the panel is stale', 'www/guardian-ui/guardian-panel.js',
-     "const GUARDIAN_UI_VERSION = '2.33.0';",
+     "const GUARDIAN_UI_VERSION = '2.34.1';",
      "const GUARDIAN_UI_VERSION = '2.25.0';",
      'deployed files are from different versions',
      ('--config-dir', '.')),
@@ -250,7 +250,7 @@ FAULTS = [
     # checked and the prose naming the number was not, so the one line whose
     # whole job is to state the version was the one line free to be wrong.
     ('INSTALL.md prose names the wrong version', 'INSTALL.md',
-     "they all read\n**2.33.0**:",
+     "they all read\n**2.34.1**:",
      "they all read\n**2.24.0**:",
      'version mismatch across the halves'),
 
@@ -377,7 +377,7 @@ FAULTS = [
     # a partially updated package, not a wholesale one.
     ('the panel offering a level the helper does not have',
      'packages/guardian_rfid.yaml',
-     "  rfid_1_notify_level:\n    name: \"RFID 1 Notify Level\"\n    icon: mdi:bell-cog\n    options:\n      - Important\n      - Everything\n      - Urgent only\n      - Off",
+     "  rfid_1_notify_level:\n    name: \"RFID 1 Notify Level\"\n    icon: mdi:bell-cog\n    options:\n      - Important\n      - Everything\n      - Urgent only\n      - \"Off\"",
      "  rfid_1_notify_level:\n    name: \"RFID 1 Notify Level\"\n    icon: mdi:bell-cog\n    options:\n      - Important\n      - Everything\n      - Urgent only",
      'error dialog'),
 
@@ -436,11 +436,15 @@ FAULTS = [
     #
     # Injected by putting the wrong number back into the NEWEST step, since that
     # is the only one the check reads - earlier passes quote what was true when
-    # they were written and are deliberately never renumbered.
+    # they were written and are deliberately never renumbered. Hence 'last': two
+    # passes in a row ended on the same count, and replacing the first one found
+    # edited the older pass, which the check rightly ignores. The fault printed
+    # MISSED and the fault was in this file. The anchor names no number either,
+    # so a new pass cannot leave it pointing at the previous one.
     ('DEPLOY.md quoting a fault count that cannot happen', 'DEPLOY.md',
-     '`37 of 37 faults caught.`',
-     '`23 of 23 faults caught.`',
-     'does not produce'),
+     ' faults caught.`',
+     '0 faults caught.`',
+     'does not produce', (), 'last'),
 
     # THE REMEDY THAT WOULD HAVE DESTROYED A HOUSEHOLD'S CONFIGURATION.
     # check_deployed named every stale file in one sentence and prescribed one
@@ -461,7 +465,7 @@ FAULTS = [
     # say "copy it".
     ('the deployed-tree check telling a household to copy configuration.yaml',
      'configuration.yaml',
-     'guardian-panel.js?v=2.33.0',
+     'guardian-panel.js?v=2.34.1',
      'guardian-panel.js?v=2.25.0',
      'DO NOT COPY configuration.yaml',
      ('--config-dir', '.')),
@@ -491,11 +495,15 @@ FAULTS = [
      '  rfid_1_notify_level:\n    name: "RFID 1 Notify Level"\n    icon: mdi:bell-cog',
      '  rfid_1_notify_level:\n    name: "RFID 1 Notify Level"\n    initial: Important\n    icon: mdi:bell-cog',
      'declares initial:'),
-    ('the notify tabs have no persistNotifyLevel',
+    # This one used to demand the opposite: that the panel follow the script with
+    # its own write to the same helper. That second write hid a script that had
+    # stopped working, and carried out writes the script had just refused.
+    ('the panel writing a key setting behind the script\'s back',
      'www/guardian-ui/guardian-panel.js',
-     '  persistNotifyLevel:',
-     '  persistNotifyLevelRemoved:',
-     'persistNotifyLevel'),
+     "const ACTIONS = {\n",
+     "const ACTIONS = {\n  persistNotifyLevel: (hass, slot, option) => hass.callService('input_select',"
+     " 'select_option', { option }, { entity_id: `input_select.rfid_${slot}_notify_level` }),\n",
+     'behind guardian_slot_write'),
     ('personAlerts still treats house admins as notify editors',
      'www/guardian-ui/guardian-panel.js',
      '  if (!canEditNotifyPrefs(hass, slot)) {',
@@ -515,6 +523,112 @@ FAULTS = [
      "  guardian_lamp_presample:\n    name: Guardian Lamp Pre-Sample State\n    max: 40",
      "  guardian_lamp_presample:\n    name: Guardian Lamp Pre-Sample State\n    initial: none\n    max: 40",
      'where stash = states('),
+
+    # ---- fiftieth pass -----------------------------------------------------
+
+    # EVERY KEY SETTING REFUSED, AND THE PHONE BLAMED FOR IT. Home Assistant
+    # turned slot '1' into the integer 1 on its way into guardian_slot_write,
+    # and `which not in ['1', '2', ...]` is true for the integer, so every save
+    # was "Invalid slot". Injected as the exact comparison that shipped.
+    ('a slot number compared with text',
+     'scripts.yaml',
+     "{{ (which | string | trim) not in ((states('sensor.guardian_rfid_slots')\n        | string)",
+     "{{ which not in ((states('sensor.guardian_rfid_slots')\n        | string)",
+     'the comparison never matches'),
+
+    # The refusal nobody heard. A stop with error: true at the top of a script
+    # called as a service is swallowed, so the panel was told "saved".
+    ('a refused setting that raises instead of answering',
+     'scripts.yaml',
+     "    - stop: Unauthorized.\n      response_variable: outcome",
+     "    - stop: Unauthorized.\n      error: true",
+     'guardian_slot_write refuses with error: true, which nobody hears', (), 'last'),
+
+    # The same words in the script that connects a phone, which comes earlier in
+    # the file. When it was added this fault landed on it, no check was looking
+    # there, and the line above printed MISSED.
+    ('a phone that cannot be connected, and no answer why',
+     'scripts.yaml',
+     "    - stop: Unauthorized.\n      response_variable: outcome",
+     "    - stop: Unauthorized.\n      error: true",
+     'guardian_connect_phones refuses with error: true, which nobody hears'),
+
+    # Off without its quotes is the boolean false, so the helper's fourth choice
+    # was "False" and the panel's Off button could only ever error.
+    ('a notification level YAML reads as a boolean',
+     'packages/guardian_rfid.yaml',
+     '      - "Off"',
+     '      - Off',
+     'without quotes'),
+
+    # The alarm and the presence logic judging one opening by different rules.
+    # One threshold moved in one copy, which is how two pasted blocks drift.
+    ('the two readers of a door opening drifting apart',
+     'automations.yaml',
+     "lever_peak | float(0) >= 12",
+     "lever_peak | float(0) >= 8",
+     'the two copies differ'),
+
+    # A scan event with no result skipped the replay window, was granted, and
+    # moved the stored counter to whatever the event carried.
+    ('a scan with no result moving the key counter',
+     'scripts.yaml',
+     "rotated_b | bool and\n        scan_result != '' and window_ok | bool }}",
+     "rotated_b | bool and\n        (scan_verdict_unused | default(true)) }}",
+     'without testing scan_result'),
+
+    # A copied key answering a live challenge: the push went first, and the
+    # alarm waited for it to be delivered.
+    ('the scan script waiting for a push before the alarm',
+     'scripts.yaml',
+     "      - action: script.turn_on\n        continue_on_error: true\n        target:\n          entity_id: script.guardian_notify_person\n        data:\n          variables:\n            slot: '{{ matched_slot | string | trim }}'\n            critical: true",
+     "      - action: script.guardian_notify_person\n        continue_on_error: true\n        data:\n            slot: '{{ matched_slot | string | trim }}'\n            critical: true",
+     'waits for a push'),
+
+    # "Authenticate now", heard after being let in. The press trusted a flag read
+    # five seconds earlier.
+    ('the challenge tone playing after the welcome',
+     'automations.yaml',
+     "        - if:\n          - condition: state\n            entity_id: input_boolean.guardian_entry_challenge\n            state: 'on'\n          - condition: not\n            conditions:\n            - condition: state\n              entity_id: input_text.portal_display_state\n              state: ALARM\n          then:\n          - action: button.press",
+     "        - if:\n          - condition: template\n            value_template: '{{ true }}'\n          then:\n          - action: button.press",
+     'a sound can play after the reason for it has gone'),
+
+    # GRANTED and the welcome, with the challenge still counting down to the
+    # siren behind them.
+    ('the PIN answering the wrong clock',
+     'automations.yaml',
+     "      - condition: state\n        entity_id: input_boolean.guardian_entry_challenge\n        state: 'off'\n      sequence:\n      - action: script.guardian_clear_doorbell_exit_pin",
+     "      sequence:\n      - action: script.guardian_clear_doorbell_exit_pin",
+     'GRANTED, then the full alarm'),
+
+    # The allowance for a door springing back open must stay below the siren.
+    ('a recent passage quieting the instant siren',
+     'automations.yaml',
+     "\"{{ origin == 'inside' and house_empty | bool(false)\n",
+     "\"{{ origin == 'inside' and house_empty | bool(false) and not (same_passage | bool(false))\n",
+     'quiet the instant siren'),
+
+    # Armed over an open door: no warning, and past five minutes no alarm either.
+    ('a door already open when elevated mode came on',
+     'automations.yaml',
+     "        - open_alarm\n        - armed_alarm\n",
+     "        - open_alarm\n",
+     'already open when elevated mode came on'),
+
+    # The two-minute watchdog that cancelled the ten-minute window.
+    ('the screen watchdog cancelling the phone-PIN window',
+     'automations.yaml',
+     "      - condition: state\n        entity_id: input_boolean.guardian_doorbell_exit_pin\n        state: 'off'\n      - condition: state\n        entity_id: input_boolean.guardian_entry_challenge\n        state: 'off'\n    - condition: and\n",
+     "    - condition: and\n",
+     'cancels a longer window'),
+
+    # Preflight itself, on a Python without PyYAML. It used to promise that
+    # "everything else still ran" and then die on a traceback further down.
+    ('preflight run without PyYAML',
+     'tools/guardian-preflight.py',
+     "try:\n    import yaml\n",
+     "try:\n    raise ImportError('no module named yaml')\n",
+     'needs PyYAML'),
 ]
 
 
@@ -553,12 +667,22 @@ def main():
         # happens to have the same shape - so --config-dir . exercises it here.
         name, rel, good, bad, expect = entry[:5]
         extra = entry[5] if len(entry) > 5 else ()
+        which = entry[6] if len(entry) > 6 else 'first'
         path = os.path.join(REPO, rel)
-        original = io.open(path, encoding='utf-8').read()
-        if original.count(good) < 1:
+        # newline='' keeps the file's own line endings, so restoring it is exact.
+        # The anchors are written with \\n; a CRLF checkout is matched as LF.
+        with io.open(path, encoding='utf-8', newline='') as f:
+            original = f.read()
+        text = original.replace('\r\n', '\n')
+        if text.count(good) < 1:
             print('SKIP  %-46s (anchor not found)' % name); ok = False; continue
-        # replace only the first occurrence, which is the site under test
-        injected = original.replace(good, bad, 1)
+        # Replace one occurrence: the first is the site under test, unless the
+        # entry says it is the last.
+        if which == 'last':
+            head, _, tail = text.rpartition(good)
+            injected = head + bad + tail
+        else:
+            injected = text.replace(good, bad, 1)
         write(path, injected)
         try:
             rc, out = preflight(extra)

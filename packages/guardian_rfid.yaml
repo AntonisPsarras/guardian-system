@@ -555,7 +555,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_2_notify_level:
     name: "RFID 2 Notify Level"
     icon: mdi:bell-cog
@@ -563,7 +563,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_3_notify_level:
     name: "RFID 3 Notify Level"
     icon: mdi:bell-cog
@@ -571,7 +571,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_4_notify_level:
     name: "RFID 4 Notify Level"
     icon: mdi:bell-cog
@@ -579,7 +579,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_5_notify_level:
     name: "RFID 5 Notify Level"
     icon: mdi:bell-cog
@@ -587,7 +587,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_6_notify_level:
     name: "RFID 6 Notify Level"
     icon: mdi:bell-cog
@@ -595,7 +595,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_7_notify_level:
     name: "RFID 7 Notify Level"
     icon: mdi:bell-cog
@@ -603,7 +603,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_8_notify_level:
     name: "RFID 8 Notify Level"
     icon: mdi:bell-cog
@@ -611,7 +611,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
   rfid_9_notify_level:
     name: "RFID 9 Notify Level"
     icon: mdi:bell-cog
@@ -619,7 +619,7 @@ input_select:
       - Important
       - Everything
       - Urgent only
-      - Off
+      - "Off"
 
 template:
   - sensor:
@@ -992,7 +992,14 @@ template:
           {% set ids = states.notify
                        | map(attribute='object_id')
                        | reject('in', skip) | unique | list | sort %}
-          {{ ids | join(',') }}
+          {# Whole ids, never past 255: an over-long state is rejected and
+             reads unknown, which would hide every phone, not just the last. #}
+          {% set ns = namespace(out='') %}
+          {% for i in ids %}
+            {% set next = (ns.out ~ ',' ~ i) if ns.out else i %}
+            {% if next | length <= 255 %}{% set ns.out = next %}{% endif %}
+          {% endfor %}
+          {{ ns.out }}
         attributes:
           phones: >-
             {% set skip = ['guardian_data_log', 'persistent_notification',
@@ -1023,4 +1030,4 @@ template:
       - name: Guardian RFID Version
         unique_id: guardian_rfid_version
         icon: mdi:tag-check-outline
-        state: '2.33.0'
+        state: '2.34.1'

@@ -6334,6 +6334,346 @@ and a key fob at noticeably less, so millimetres matter.
   Check the module did not go back in rotated or offset after the cover came
   off.
 
+## Fiftieth pass — keys that would not save, a doorbell with one chance, and a door that weighs its evidence
+
+**What the house saw.** Linking a phone to a key failed with "Home Assistant
+would not accept that phone". The doorbell still missed keys held against its
+cover, where the portal reads every time. And the inside/outside call was
+sometimes wrong. Asked for alongside: a pass over the whole tree for security,
+efficiency and reliability. Then, from living with it: Super Surveillance
+misbehaving now and again, and a sound that played after the entry had been
+verified. Version **2.34.0**. Findings F-74 to F-92 in `GUARDIAN_AUDIT.md` §8.10.
+
+Both firmwares were **compiled** (ESPHome 2026.8.2: doorbell RAM 32.5%, flash
+58.2%; portal RAM 35.1%, flash 27.6%). The Home Assistant half was run on a
+real Home Assistant engine with simulated devices. **Nothing here has been
+flashed or tried at the door.**
+
+### 1. Every key setting was refused, and the phone got the blame
+
+Home Assistant turned slot `"1"` into the number `1`, and `guardian_slot_write`
+compared it with a list of text. Every write since 2.32.0 was "Invalid slot".
+The script's `error: true` is swallowed for a script called as a service, so the
+panel saw success, waited five seconds and guessed. Account and notification
+level seemed to work only because the panel wrote those helpers a second time
+itself — which also carried out writes the script had just refused.
+
+- `guardian_slot_write` compares text with text, adds a phone to the list on
+  demand, reads the helper back, and **answers** `{ok, reason, live}` on every
+  path. The panel shows the real reason and no longer writes around it.
+- The notification level **Off** could never be chosen: unquoted, YAML reads it
+  as `false`. Quoted on all nine keys.
+- A key named with digits only (`7`) aborted the write. Fixed.
+- Unlinking clears the saved phone first, so a refresh cannot put it back.
+- The phone, light and tracker lists stop at whole names. Past 255 characters
+  the sensor read `unknown` and *every* entry vanished; with 33 lights in the
+  house Guardian lost its lamp.
+
+### 2. The doorbell reader
+
+The reader sits behind the cover, so a key on top is at the edge of the field:
+powered some of the time, heard some of the time. It made one attempt every
+250 ms. The forty-ninth pass raised how well it hears; nothing raised how often
+it asks, or how much power the key gets.
+
+- **More attempts.** Five per poll, polls every 125 ms, with the wait for an
+  answer cut from 25 ms to 3 ms. A poll holds the loop about as long as before.
+- **More power.** Both halves of the antenna driver at the top of their range.
+  If the supply cannot carry it the chip resets; three resets in ten minutes
+  and the reader goes back to normal drive until the next boot.
+- **Settings that adapt.** Seven gain and threshold combinations are tried in
+  turn. The one that reads the key is kept for that scan and tried first next
+  time.
+- **A second chance in the same tap** when a frame is garbled.
+- **CRC on the ESP32**, not over I2C.
+- **A range test**, below.
+- **NTAG refusals.** Only two of the four refusal codes were understood, so a
+  protected tag that answered with another was never asked for its password and
+  could not be read. The portal gets this fix too.
+
+In a simulator built for this pass, a Classic key near the edge of the field went
+from being read on 5% of taps to 93%. **Those figures compare the
+old driver with the new one. They do not predict this door**; step 361 does.
+
+**The limit:** a key that gets no answer at full power is out of reach of this
+antenna. The range test shows where on the cover it does work.
+
+| Option | Values | Default | Doorbell | Portal |
+|---|---|---|---|---|
+| `attempts` | `1`–`8` | `1` | `5` | — |
+| `cw_conductance` | `0`–`63` | not written (chip `0x20`) | `63` | — |
+| `cw_n_conductance` | `0`–`15` | not written (chip `8`) | `15` | — |
+| `rf_sweep` | `true` `false` | `false` | `true` | — |
+| `presence_timeout` | time | `1s` | `500ms` | — |
+
+Leaving all of them out is the old behaviour.
+
+### 3. Which way did they go
+
+One rule used to win outright. Now every piece of evidence has a weight and the
+sum decides, with two questions kept apart: which **side** the door was opened
+from (the alarm) and which **way** the person went (presence).
+
+| Evidence | Points (+ in, − out) |
+|---|---|
+| Card at the doorbell / at the portal | +60 / −60; of two, the older loses up to 25 |
+| Inside handle turned | −50; −20 if a doorbell scan explains it |
+| Leaf swung with the handle still | +45; +100 against a lone portal scan |
+| Portal's own verdict, only between two scans | ±45 |
+| Camera, bell, phone arriving, house empty | small, capped at ±15 together |
+
+At +20 or more it is an entry, at −20 or less an exit, otherwise it stays
+unexplained until the door shuts and is judged again. The small signals can
+break a tie and can never outvote a handle or a card. The camera counts only
+while Frigate is reporting.
+
+- **Letting somebody in is an entry.** Card at the doorbell, door opened from
+  inside: the person is now At home, reason `let_in`.
+- **A stuck handle is ignored.** Ten seconds of "pressed" is not a hand. It used
+  to make every opening "from inside".
+- **Shutting the door with the inside handle** no longer means it was opened
+  from inside. The portal now sends *when* the handle moved.
+- **A portal that had just reconnected** no longer looks like a hand on the
+  handle.
+- **A tap after opening** counts: scanned out late, or tapped inside after
+  coming in with a key.
+- **An exit that did not happen** is undone when one person, alone at home,
+  scans out, shuts the door with the inside handle and their linked phone is
+  still home.
+- **Every opening keeps its score and reasons** in `input_text.guardian_last_opening`
+  (More → Internals → *Last door opening*).
+
+`Door Open Direction` and `Elevated Opening Supervisor` share one pasted block of
+evidence, and preflight fails if the copies differ.
+
+34 openings were replayed through the old and the new automations: **23 right
+before, 34 now**, and no scenario lost an alarm. Two do change, on purpose:
+
+1. **Super Surveillance on, somebody home, a card accepted at the doorbell, and
+   the door opened for them from inside** is an entry. It used to start a
+   challenge.
+2. **A handle that was already stuck** no longer sets off the *instant* siren in
+   an empty house. The opening gets the normal challenge, and the alarm if it is
+   not answered.
+
+### 4. The handle that could not find its rest
+
+The first item under *Still outstanding* since the forty-third pass. With the
+door shut and not one sample moving for a minute, the portal takes the current
+position as rest and re-zeroes the gyro. It logs `Handle rest position
+re-learned`. If it stays "pressed" for two minutes, **HANDLE** appears in the
+fault strip.
+
+### 5. Found on the way
+
+- **A scan with no result was granted.** It skipped the replay window, and moved
+  the stored counter to whatever the event said, which locks the real key out.
+  Refused as `NO_RESULT`. A stolen key still alarms without one. The matching
+  on factory UID for firmware older than the authenticator is gone with it.
+- **The PIN could be replaced without the old one** during the seconds between
+  switching PIN change on and typing the current PIN.
+- **Pushes stood in front of the door.** A correct PIN showed GRANTED only after
+  the push service had taken the message; a copied key's alarm waited the same
+  way.
+  Both are fired and not waited for.
+- **The lamp could be forgotten** when Home Assistant itself reset the picker.
+- **"PIN changed" was wiped** the instant it was shown.
+- **A verdict could stay on the portal's screen** if the portal dropped off the
+  network as it was shown.
+- **The panel** redrew everything on every state change in the house. Now about
+  four times a second at most, not at all while hidden, and at once for two
+  seconds after any touch. Leaving a page while still in one of its text fields
+  could change the title and not the page; it no longer does.
+- **Frigate's heartbeat** was written several times a second while anybody was in
+  view. Now at most every 30 s.
+
+### 6. Super Surveillance
+
+47 whole evenings were replayed with every automation running and every sound,
+screen, push and alarm written down: 30 that must stay quiet and 17 that must
+end in the siren. **10 right before, 47 now.** No alarm that should sound was
+lost. The faults needed the whole evening to show; each automation was right on
+its own.
+
+- **The sound after the welcome.** The "authenticate now" tone repeats every
+  five seconds. It checked that the challenge was still running, *then* waited
+  five seconds, then played. After a correct PIN it played once more, up to five
+  seconds later. It now stops the moment the challenge ends, and never plays
+  over the siren.
+- **GRANTED, then the alarm.** A key still recorded At home (its last exit was
+  never scanned) was taken at the doorbell for somebody *leaving*. The PIN typed
+  inside then answered that question and not the challenge, so the portal
+  welcomed the person and the siren followed. The scan now counts as arriving
+  unless the door was used in the last ten minutes, and if the door opens within
+  a minute of the scan, that scan is the card half of the challenge either way.
+- **A door that springs back.** Reopening within 15 seconds of the door shutting
+  after a verified entry or exit is the same passage, not a new intrusion. Never
+  more than three minutes from the PIN. The instant siren is decided before this.
+- **The second person.** Tapping a key at the portal after somebody else has
+  authenticated no longer asks for the PIN again and alarms after 40 seconds.
+  Two people who scan for one PIN are now both recorded.
+- **The welcome** started twice on the way out. Once now.
+- **The phone PIN window** was cancelled after two minutes, not ten, by a
+  watchdog that took its screen for a leftover. The reply was refused, and an
+  unanswered window never raised its alarm.
+- **The push** said "unauthorised opening … no card scan" when a card had been
+  accepted. It now says the PIN is still missing.
+
+**The door already open when it switches on** (new). Ten seconds in, every phone
+is told; at two minutes again; at five it is a full alarm. The clock runs from
+the door opening or the mode coming on, whichever is later. Before, arming four
+minutes and fifty seconds after the door opened sounded the siren in ten seconds
+without a warning, and a door open for longer than five minutes was never
+mentioned. The panel's status bar says it as well.
+
+### New helpers and entities
+
+| Entity | Notes |
+|---|---|
+| `input_text.guardian_last_opening` | Direction, reason, score, time, evidence. **No `initial:`**, so it survives a restart. |
+| `input_text.guardian_porch_person` | When a person was last in view. Evidence only. |
+| `input_text.guardian_last_bell` | When the bell was last pressed. Evidence only. |
+| `input_text.guardian_passage_ok_at` | When a passage was last completed with everything it needed. |
+| `input_text.guardian_door_shut_at` | When the door last shut. |
+| `input_text.guardian_mfa_also` | Other keys scanned for the same PIN. |
+| **Doorbell Reader Range Test** (switch) | On the doorbell device. Sixty seconds, then off by itself. |
+| **Doorbell Reader Signal** (text sensor) | On the doorbell device. |
+
+New automations: *Exit Scanned After Opening*, *Exit Not Taken*, *Porch Person
+Record*, *Door Shut Record*.
+
+### Preflight
+
+Six new checks: a slot number compared with text; the two copies of the door
+evidence; a scan with no result; a push the scan script waits for; a looped sound
+pressed on a condition read before a wait; Super Surveillance's clocks tripping
+over each other. Three were
+rewritten: the notification choices are read as YAML reads them, and the checks
+that *required* the panel to write behind the script's back now forbid it.
+Without PyYAML it says so and stops, instead of failing further down. The
+self-test's "wrong fault count" fault edited the wrong line of this file when two
+passes ended on the same number, and printed MISSED; it now edits the newest.
+
+### Deploy class
+
+**Copy every file, then restart Home Assistant fully.** `packages/`,
+`scripts.yaml`, `automations.yaml` and `www/` all changed; a reload does not
+create the new helpers. **Then reflash the doorbell, then the portal.** Old
+firmware works with the new files and the other way round, so stopping in
+between is safe. Copy `esphome/components/guardian_rfid/` (one new file,
+`crc_a.h`) with both device YAMLs. No key needs enrolling again.
+
+### Verify
+
+357. **Files agree.** After the full restart, More → Diagnostics shows
+     **2.34.0** on every row. *Not done.*
+358. **A phone links.** Keys, People & Alerts → a key → Alerts go to → pick the
+     phone. It stays, with no red text. Reload the page: still there. Restart
+     Home Assistant: still there. Send test alert arrives. *Not done.*
+359. **A refusal says why.** As a user who is not an administrator, change
+     another person's key. "Those settings belong to someone else", and nothing
+     changes. *Not done.*
+360. **Range test.** Flash the doorbell. Turn on **Doorbell Reader Range Test**,
+     hold a key against the cover and move it slowly while watching **Doorbell
+     Reader Signal**. Mark the best spot. It ends with `Saved N dB, read N% of
+     tries` and turns itself off. No scan is reported meanwhile. If it says
+     `Finished: no key was seen`, the key was out of reach everywhere it was
+     held. *Needs the doorbell and a key.*
+361. **It reads through the cover.** At that spot, tap each key 20 times,
+     lifting it fully in between. At least 19 of 20 `result=ok`, and never two
+     scans for one tap. Do the same at the portal and compare. *Needs the
+     doorbell and a key.*
+362. **The supply holds.** Watch the doorbell's logs through step 361. If
+     `transmitter drive back to the chip default` appears, the 3.3 V rail cannot
+     carry full drive: remove `cw_conductance` and `cw_n_conductance` from
+     `doorbell-unit.yaml` and flash again. The rest of the improvement stays.
+     *Needs the doorbell.*
+363. **The portal still reads.** Flash the portal. Ten taps, ten GRANTED.
+     *Needs the door.*
+364. **Direction.** Ten entries and ten exits, mixed, some with a card and some
+     with only the key or the handle. After each, *Last door opening* on More →
+     Internals must name the right direction. Write down the line for any that
+     is wrong: the score says which piece of evidence did it. *Needs the door.*
+365. **Letting somebody in.** Scan a key at the doorbell and have somebody inside
+     open the door. That key reads At home, reason `let_in`. *Needs two people.*
+366. **A stuck handle.** Hang something on the inside handle so it reads pressed,
+     door shut. After ten seconds an entry with the key is still an entry. After
+     about a minute the portal re-learns, or after two the fault strip shows
+     HANDLE. Remove it, leave the door shut for a minute, and the handle reads
+     normally. *Needs the door.*
+367. **THE ALARM STILL ALARMS.** Super Surveillance on. Open the door from
+     outside with no card and do not answer: challenge, then siren. Then with
+     every key Away, open it from inside: siren at once. **Do not skip this one;
+     the direction logic feeding it was rewritten.** *Needs the door.*
+368. **Copied and stolen keys.** Re-run step 316, and scan a key marked
+     Stolen/Lost: siren on the tap. *Not done.*
+369. **Changing the PIN** at the keypad: the green screen stays about three
+     seconds. The old PIN no longer works, the new one does. *Not done.*
+370. **Preflight.** `python tools/guardian-preflight.py` reports all literals at
+     **2.34.0** and passes. The self-test is step 376.
+371. **Quiet after the welcome.** Super Surveillance on. Scan at the doorbell,
+     open with the key, wait for the tone, enter the PIN. GRANTED, one welcome,
+     then silence. Do it five times. *Needs the door.*
+372. **The door reopened.** Straight after step 371, shut the door and open it
+     again within ten seconds, shut it: nothing. Wait half a minute and open it
+     once more: challenge. *Needs the door.*
+373. **Coming home with a stale key.** Set your key to At home by hand, leave the
+     door shut for over ten minutes, then arrive as in step 371. The screen asks
+     for the PIN, it clears the challenge, no alarm. *Needs the door.*
+374. **Two people, one PIN.** Both scan at the doorbell, one enters the PIN: both
+     read At home. Again with the second person tapping inside instead: GRANTED,
+     no second PIN. *Needs two people.*
+375. **Armed over an open door.** Open the door, switch Super Surveillance on. A
+     push after ten seconds, another at two minutes, **the siren at five**. Then
+     again, shutting the door after the first push: nothing more. *Needs the
+     door.*
+376. **Preflight's own test.** `python tools/guardian-selftest-preflight.py` ends
+     **`49 of 49 faults caught.`**
+
+## Fifty-first pass — the phone that was not in the list
+
+**What the house saw.** Straight after 2.34.0, linking a phone to a key: the
+phone was not there to pick. Version **2.34.1**. Findings F-93 and F-94 in
+`GUARDIAN_AUDIT.md` §8.11.
+
+Home Assistant makes a phone's `notify` entity once, while it loads that phone's
+registration, and only if the app has already given it a push address. An app
+that gives it later gets the old `notify.mobile_app_*` service at once and no
+entity until the next restart. Guardian lists entities, so the phone was missing,
+with nothing to say why. Reproduced with Home Assistant's own `mobile_app`
+integration (2026.12.3). **Which of the causes below this phone had is not known
+from here; step 377 says.**
+
+- **By itself.** *Connect New Phone* notices the service arrive and reloads that
+  one registration, which makes the entity: listed within 40 seconds. A phone
+  that already has its entity is never touched, and the reload cannot set itself
+  off again.
+- **By hand.** A phone that is signed in and cannot be sent to is now shown,
+  greyed out, under *Alerts go to* and on More → Diagnostics, with **Connect**
+  for an administrator. The answer names the cause: no push address, or an entity
+  switched off in Home Assistant.
+- **"Their phone looks like…"** on a key card had never appeared. It read a
+  field Home Assistant does not send. It now asks the person entity, which knows
+  both the account and the phone.
+
+### Deploy class
+
+**Copy `configuration.yaml`, `automations.yaml`, `scripts.yaml`, both files in
+`packages/` and `www/guardian-ui/guardian-panel.js`, then restart Home Assistant
+fully.** No firmware changed: do not reflash for this.
+
+### Verify
+
+377. **The missing phone.** Keys, People & Alerts → a key without a phone →
+     Alerts go to. The phone is there to pick, or greyed out with **Connect**
+     under it: press it and do what it says. If the phone is in neither place,
+     the app on it is not signed in to this Home Assistant. *Not done.*
+378. **A new phone.** Sign in on a phone that has never been used, and allow
+     notifications only after the app has opened. Within a minute it can be
+     picked. *Needs a spare phone.*
+379. **Preflight.** All literals at **2.34.1**, and the self-test ends
+     **`50 of 50 faults caught.`**
+
 ## Still outstanding
 
 *Found in the forty-third pass and deliberately not fixed. Each says why, so the
@@ -6354,6 +6694,10 @@ next pass starts from a decision rather than a rediscovery.*
   that distinguishes a latched reference from ordinary drift, and that cannot be
   designed without accelerometer traces from the real door — a threshold guessed
   from here would either never fire or fire on every windy day.
+  *(Fiftieth pass: the portal re-learns rest after a minute with the door shut
+  and no sample differing from the last beyond sensor noise, which needs no
+  guess about the angle; Home Assistant ignores a handle pressed for over ten
+  seconds and shows HANDLE after two minutes. Unverified on hardware: step 366.)*
 - **A card withdrawn mid-write used to become a permanent alarm against its
   owner.** *(Forty-sixth pass attempted a recovery that does not change the
   on-card format.)* `write_payload_` now commits the counter last; a GDN1

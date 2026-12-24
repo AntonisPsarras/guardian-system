@@ -124,6 +124,11 @@ process_rfid_scan:
     open and cards are presented one after another, the queue fills in seconds
     and the reader appears to go dead.
 
+    The pushes are fired the same way since the fiftieth pass.
+    guardian_notify_person sends a plain message itself and waits for the
+    push service to take it, so a copied key's screen - and, during a
+    challenge, its alarm - waited for the internet.
+
     The remaining "action: script.*" calls are guardian_set_display,
     guardian_reconcile_presence, guardian_authorize_passage and
     guardian_clear_entry_challenge. All of them are helper writes and events;
@@ -168,7 +173,6 @@ process_rfid_scan:
       counter_n: '{{ counter | default(0, true) | int(0) }}'
       rotated_b: '{{ (rotated | default(false, true) | string | lower) in [''true'', ''on'', ''1''] }}'
       uid_raw: '{{ uid | default('''', true) | string | trim }}'
-      uid_hash: '{{ uid | default('''', true) | string | trim | sha256 if (uid | default('''', true) | string | trim | length) > 0 else '''' }}'
       slot_ids: "{{ (states('sensor.guardian_rfid_slots') | string).split(',')
                    | map('trim') | reject('eq', '') | list }}"
       # Occupied = 16 hex card_id. A leftover rfid_N_hash is not a credential.
@@ -183,18 +187,6 @@ process_rfid_scan:
                             | string | trim | lower %}
             {% if stored | length == 16 and stored is match('^[0-9a-f]{16}$')
                  and stored == cid %}
-              {% set ns.slot = i | string %}
-            {% endif %}
-          {% endfor %}
-        {% elif (result | default('', true) | string | trim | length) == 0 %}
-          {# Pre-flash firmware still sends uid and no result. Match the old
-             hash for the one-restart overlap, then it dies: enrollment no
-             longer writes hashes, and flashed readers always send result. #}
-          {% set uh = uid | default('', true) | string | trim | sha256 %}
-          {% for i in ids %}
-            {% set stored = states('input_text.rfid_' ~ i ~ '_hash')
-                            | string | trim | lower %}
-            {% if stored | length == 64 and stored == uh %}
               {% set ns.slot = i | string %}
             {% endif %}
           {% endfor %}
@@ -392,9 +384,20 @@ process_rfid_scan:
       # a live 30s challenge (they just walked out) or presence still At home
       # (they left without scanning inside) is an exit that needs the 10-minute
       # phone PIN, not MFA at a keypad they cannot reach.
+      #
+      # NOBODY LEAVES THROUGH A DOOR THAT HAS NOT OPENED. A card recorded At home
+      # at the outside reader, with the door shut for the last ten minutes, is
+      # somebody coming home whose last exit was never scanned - much the more
+      # common of the two. They were asked on their phone to confirm an exit, and
+      # the PIN they then typed inside answered that instead of the challenge.
+      # After a restart the door reads as just changed, which keeps the old
+      # answer; the supervisor puts that right when the door opens. Behind
+      # door_closed, so a missing contact is "false", not a TemplateError.
       doorbell_exit: "{{ (elevated_mode | bool) and (source == 'doorbell')
         and (door_closed | bool) and (slot_ok | bool)
-        and ((challenge_active | bool) or (presence_before == 'At home')) }}"
+        and ((challenge_active | bool) or (presence_before == 'At home'
+             and (as_timestamp(now()) - as_timestamp(
+                  states.binary_sensor.guardian_interior_portal_door_contact.last_changed, 0)) <= 600)) }}"
   # Raise the alarm proper for a Stolen/Lost key, still ahead of the trace,
   # reconcile, the counter write and the choose. The siren already started
   # above; this is what keeps it going and makes it stoppable.
@@ -441,7 +444,7 @@ process_rfid_scan:
   - if:
     - condition: template
       value_template: "{{ slot_ok | bool and
-        (scan_result == '' or window_ok | bool) and
+        scan_result != '' and window_ok | bool and
         states('input_select.rfid_' ~ (matched_slot | string | trim))
           not in ['Stolen', 'Stolen/Lost'] }}"
     then:
@@ -455,7 +458,7 @@ process_rfid_scan:
   - if:
     - condition: template
       value_template: "{{ slot_ok | bool and rotated_b | bool and
-        (scan_result == '' or window_ok | bool) }}"
+        scan_result != '' and window_ok | bool }}"
     then:
     - action: input_number.set_value
       continue_on_error: true
@@ -501,6 +504,40 @@ process_rfid_scan:
   #
   # The door reads are behind is_state() short-circuits, so a missing contact
   # entity is "false", never a TemplateError in front of the choose.
+  #
+  # THE SAME TAP AFTER A KEY. Someone who came in with a house key has completed
+  # no entry for the test above to find, but a card recorded Away that turns up
+  # on the INSIDE reader while the door is open, or only just shut, has arrived
+  # all the same. Reconcile above has already put them At home; an exit window
+  # on top of that could only take it back. Not when the door was last opened
+  # from inside - that is somebody on their way out with a stale record.
+  #
+  # In elevated mode a scan has to go on to ask for the PIN - unless THIS opening
+  # has already been answered with card and PIN. Two people come home, one of them
+  # authenticates, and the other taps their own key at the still-open door: that
+  # asked for the PIN again, and forty seconds later it was the full alarm.
+  # Whatever that second card was recorded as; a stale At home is no reason for a
+  # siren. The tap opens nothing, so it lets nobody in.
+  - variables:
+      just_arrived: >-
+        {% set m = matched_slot | string | trim %}
+        {% set last = (states('input_text.guardian_last_opening') | string).split('|') %}
+        {% set opened_inside = last | count >= 4 and last[0] == 'exit'
+             and (as_timestamp(now()) - (last[3] | float(0))) <= 180 %}
+        {% set door_on = is_state('binary_sensor.guardian_interior_portal_door_contact', 'on') %}
+        {% set door_just_shut = is_state('binary_sensor.guardian_interior_portal_door_contact', 'off')
+             and (as_timestamp(now()) - as_timestamp(
+                  states.binary_sensor.guardian_interior_portal_door_contact.last_changed, 0)) <= 15
+             and last | count >= 4 and (as_timestamp(now()) - (last[3] | float(0))) <= 180 %}
+        {% set entered = (states('input_text.guardian_last_entry') | string).split('|') %}
+        {% set at = (entered[1] | float(0)) if entered | count == 2 else 0 %}
+        {% set answered = at > 0 and (as_timestamp(now()) - at) <= 180
+             and last | count >= 4 and at >= (last[3] | float(0)) - 2 %}
+        {{ source == 'interior_portal' and (slot_ok | bool)
+           and ((answered if elevated_mode | bool
+                 else (presence_before | string) == 'Away')) and not opened_inside
+           and (door_on or door_just_shut)
+           and (states('input_select.rfid_' ~ m ~ '_policy') if m else 'visitor') != 'visitor' }}
   - variables:
       entry_finish: >-
         {% set m = matched_slot | string | trim %}
@@ -513,10 +550,10 @@ process_rfid_scan:
         {% set door_just_shut = is_state('binary_sensor.guardian_interior_portal_door_contact', 'off')
              and (as_timestamp(now()) - as_timestamp(
                   states.binary_sensor.guardian_interior_portal_door_contact.last_changed, 0)) <= 15 %}
-        {{ source == 'interior_portal' and (slot_ok | bool) and m in who
-           and (as_timestamp(now()) - at) <= 180
-           and (door_on or door_just_shut)
-           and (counter_ok | bool) and scan_result in ['', 'ok']
+        {{ source == 'interior_portal' and (slot_ok | bool)
+           and ((m in who and (as_timestamp(now()) - at) <= 180
+                 and (door_on or door_just_shut)) or just_arrived | bool)
+           and (counter_ok | bool) and scan_result == 'ok'
            and not is_state('input_boolean.portal_mfa_pending', 'on')
            and not is_state('input_boolean.guardian_entry_challenge', 'on')
            and not is_state('input_boolean.guardian_doorbell_exit_pin', 'on') }}
@@ -538,6 +575,7 @@ process_rfid_scan:
                  and not stolen %}CLONE
         {%- elif enroll_mode | bool and not valid and enroll_hold | bool %}HOLD
         {%- elif stolen %}STOLEN
+        {%- elif scan_result == '' %}NO_RESULT
         {%- elif valid and rotated_b | bool and not (counter_ok | bool) %}HOLD_COUNTER
         {%- elif enroll_hold | bool and valid %}HOLD
         {%- elif doorbell_exit | bool and valid %}DOORBELL_EXIT_PIN
@@ -545,7 +583,7 @@ process_rfid_scan:
         {%- elif enroll_mode | bool and valid %}ENROLL_DUP
         {%- elif entry_finish | bool %}ENTRY_DONE
         {%- elif valid and elevated_mode | bool %}MFA
-        {%- elif valid and counter_ok | bool and scan_result in ['', 'ok'] %}GRANTED
+        {%- elif valid and counter_ok | bool and scan_result == 'ok' %}GRANTED
         {%- elif enroll_mode | bool and target_ok | bool
                  and not (card_id_norm | length == 16 and card_id_norm is match('^[0-9a-f]{16}$')) %}HOLD
         {%- elif enroll_mode | bool and target_ok | bool %}ENROLL
@@ -739,19 +777,22 @@ process_rfid_scan:
           name: '{{ matched_name }}'
           source: '{{ source }}'
           counter: '{{ counter_n }}'
-      - action: script.guardian_notify_person
+      - action: script.turn_on
         continue_on_error: true
+        target:
+          entity_id: script.guardian_notify_person
         data:
-          slot: '{{ matched_slot | string | trim }}'
-          critical: true
-          category: security
-          severity: urgent
-          title: 'Guardian: copied key rejected'
-          message: >-
-            {{ matched_name if matched_name else 'Key ' ~ (matched_slot | string | trim) }}
-            presented a stale counter at the {{ source }} reader. The real key
-            still works; this copy does not. Flag Stolen/Lost if the original
-            is missing.
+          variables:
+            slot: '{{ matched_slot | string | trim }}'
+            critical: true
+            category: security
+            severity: urgent
+            title: 'Guardian: copied key rejected'
+            message: >-
+              {{ matched_name if matched_name else 'Key ' ~ (matched_slot | string | trim) }}
+              presented a stale counter at the {{ source }} reader. The real key
+              still works; this copy does not. Flag Stolen/Lost if the original
+              is missing.
       - action: script.guardian_set_display
         data:
           value: CLONE
@@ -835,6 +876,33 @@ process_rfid_scan:
       # for the same reason: the alarm is now raised for every stolen scan,
       # which is what a key its owner reported missing warrants regardless of
       # whether a challenge happened to be open.
+    # A SCAN THAT DOES NOT SAY HOW IT WENT IS NOT A SCAN. Both readers have
+    # stated a result on every event since the authenticator went in. An empty
+    # one used to be waved through for the uid-only firmware before that, and it
+    # skipped the replay window on the way: anything able to put an event on the
+    # bus could open a passage with a card_id and no counter at all. After
+    # STOLEN, so a key reported missing still raises its alarm however little
+    # the event says; ahead of everything that grants, enrolls or answers a
+    # challenge.
+    - conditions:
+      - condition: template
+        value_template: "{{ scan_result == '' }}"
+      sequence:
+      - action: system_log.write
+        continue_on_error: true
+        data:
+          level: warning
+          logger: guardian.rfid
+          message: >-
+            Guardian: refused a card scan from {{ source }} that carried no
+            result. If this is a real reader, it needs the current firmware.
+      - action: script.guardian_set_display
+        data:
+          value: HOLD
+      - action: button.press
+        continue_on_error: true
+        target:
+          entity_id: button.guardian_interior_portal_play_denied
     - conditions:
       - condition: template
         value_template: '{{ slot_ok | bool and rotated_b | bool
@@ -918,6 +986,23 @@ process_rfid_scan:
       - condition: template
         value_template: '{{ slot_ok | bool }}'
       sequence:
+      # A second card for the same challenge keeps the first one on record.
+      # Before card_ok goes on below: that flag is what says there was a first.
+      - action: input_text.set_value
+        continue_on_error: true
+        target:
+          entity_id: input_text.guardian_mfa_also
+        data:
+          value: >-
+            {%- set ids = (states('sensor.guardian_rfid_slots') | string).split(',')
+                          | map('trim') | reject('eq', '') | list -%}
+            {%- set cur = matched_slot | string | trim -%}
+            {%- set prev = states('input_text.pending_mfa_slot') | string | trim -%}
+            {%- set live = is_state('input_boolean.guardian_challenge_card_ok', 'on') -%}
+            {%- set also = (states('input_text.guardian_mfa_also') | string).split(',')
+                           | map('trim') | list -%}
+            {{- (((also + [prev]) | select('in', ids) | reject('eq', cur) | unique
+                  | list | join(',')) if live else '') or 'none' }}
       - action: input_boolean.turn_on
         target:
           entity_id: input_boolean.guardian_challenge_card_ok
@@ -967,24 +1052,27 @@ process_rfid_scan:
         - action: button.press
           target:
             entity_id: button.guardian_interior_portal_play_mfa_challenge
-        - action: script.guardian_notify_person
+        - action: script.turn_on
           continue_on_error: true
+          target:
+            entity_id: script.guardian_notify_person
           data:
-            slot: '{{ matched_slot | string | trim }}'
-            critical: false
-            # The flagship "my key" event, and the single biggest source of the
-            # noise this feature exists to cut: one push every time you come
-            # home. routine, so it stops at Important - but the mine toggle,
-            # which is on by default, deliberately lets it through the level
-            # floor anyway. That is what "tell me when my card is scanned"
-            # means, and the switch that says so is the way to turn it off.
-            category: mine
-            severity: routine
-            title: 'Guardian: card accepted'
-            message: >-
-              {{ matched_name if matched_name else ('Key ' ~
-              (matched_slot | string | trim)) }} was scanned. Super
-              surveillance is still on — enter the master PIN at the keypad.
+            variables:
+              slot: '{{ matched_slot | string | trim }}'
+              critical: false
+              # The flagship "my key" event, and the single biggest source of the
+              # noise this feature exists to cut: one push every time you come
+              # home. routine, so it stops at Important - but the mine toggle,
+              # which is on by default, deliberately lets it through the level
+              # floor anyway. That is what "tell me when my card is scanned"
+              # means, and the switch that says so is the way to turn it off.
+              category: mine
+              severity: routine
+              title: 'Guardian: card accepted'
+              message: >-
+                {{ matched_name if matched_name else ('Key ' ~
+                (matched_slot | string | trim)) }} was scanned. Super
+                surveillance is still on — enter the master PIN at the keypad.
     # Enrollment mode with a card that is ALREADY registered. Without this the
     # tap fell through to the normal matched branch and silently opened a 20s
     # passage window, so the obvious way to check "did that card actually save?"
@@ -1081,6 +1169,27 @@ process_rfid_scan:
       - condition: template
         value_template: '{{ entry_finish | bool }}'
       sequence:
+      # Arriving by key and tapping is an entry too: a second tap has to finish
+      # it like any other, not start an exit.
+      - if:
+        - condition: template
+          value_template: '{{ just_arrived | bool }}'
+        then:
+        - action: input_text.set_value
+          continue_on_error: true
+          target:
+            entity_id: input_text.guardian_last_entry
+          data:
+            # Added to whoever came in with them, not instead of them.
+            value: >-
+              {%- set was = (states('input_text.guardian_last_entry') | string).split('|') -%}
+              {%- set fresh = was | count == 2
+                    and (as_timestamp(now()) - (was[1] | float(0))) <= 180 -%}
+              {%- set ids = (states('sensor.guardian_rfid_slots') | string).split(',')
+                            | map('trim') | reject('eq', '') | list -%}
+              {%- set who = (was[0].split(',') | map('trim') | select('in', ids) | list)
+                            if fresh else [] -%}
+              {{- (who + [matched_slot | string | trim]) | unique | join(',') }}|{{ as_timestamp(now()) | int(0) }}
       - action: script.guardian_set_display
         data:
           value: GRANTED
@@ -1112,6 +1221,24 @@ process_rfid_scan:
       - action: timer.cancel
         target:
           entity_id: timer.guardian_mfa_window
+      # Two people scanning at the same reader for one PIN. At the other reader it
+      # is somebody going the other way, and theirs is not this passage.
+      - action: input_text.set_value
+        continue_on_error: true
+        target:
+          entity_id: input_text.guardian_mfa_also
+        data:
+          value: >-
+            {%- set ids = (states('sensor.guardian_rfid_slots') | string).split(',')
+                          | map('trim') | reject('eq', '') | list -%}
+            {%- set cur = matched_slot | string | trim -%}
+            {%- set prev = states('input_text.pending_mfa_slot') | string | trim -%}
+            {%- set live = is_state('input_boolean.portal_mfa_pending', 'on')
+                  and is_state('input_text.pending_mfa_source', source | string | trim) -%}
+            {%- set also = (states('input_text.guardian_mfa_also') | string).split(',')
+                           | map('trim') | list -%}
+            {{- (((also + [prev]) | select('in', ids) | reject('eq', cur) | unique
+                  | list | join(',')) if live else '') or 'none' }}
       - action: input_text.set_value
         target:
           entity_id: input_text.pending_mfa_slot
@@ -1149,25 +1276,28 @@ process_rfid_scan:
       - action: button.press
         target:
           entity_id: button.guardian_interior_portal_play_mfa_challenge
-      - action: script.guardian_notify_person
+      - action: script.turn_on
         continue_on_error: true
+        target:
+          entity_id: script.guardian_notify_person
         data:
-          slot: '{{ matched_slot | string | trim }}'
-          critical: false
-          category: mine
-          severity: routine
-          title: 'Guardian: card accepted'
-          message: >-
-            {{ matched_name if matched_name else ('Key ' ~
-            (matched_slot | string | trim)) }} was scanned. Enter the master
-            PIN at the keypad to pass.
+          variables:
+            slot: '{{ matched_slot | string | trim }}'
+            critical: false
+            category: mine
+            severity: routine
+            title: 'Guardian: card accepted'
+            message: >-
+              {{ matched_name if matched_name else ('Key ' ~
+              (matched_slot | string | trim)) }} was scanned. Enter the master
+              PIN at the keypad to pass.
     - conditions:
       - condition: template
         value_template: '{{ slot_ok | bool }}'
       - condition: template
         value_template: '{{ counter_ok | bool }}'
       - condition: template
-        value_template: '{{ scan_result in ['''', ''ok''] }}'
+        value_template: '{{ scan_result == ''ok'' }}'
       sequence:
       - action: script.guardian_authorize_passage
         data:
@@ -1274,21 +1404,24 @@ process_rfid_scan:
               "max" set below 16, which truncates the card_id silently. The YAML
               helper in packages/guardian_rfid.yaml is already max: 16; if a
               leftover UI helper is still winning, delete it and restart.
-        - action: script.guardian_notify_person
+        - action: script.turn_on
           continue_on_error: true
+          target:
+            entity_id: script.guardian_notify_person
           data:
-            slot: '{{ target_slot | string | trim }}'
-            critical: true
-            # An install fault, not a door event: the helper would not hold a
-            # 16-character card_id. system, so it is not silenced by somebody
-            # muting their own key.
-            category: system
-            severity: urgent
-            title: 'Guardian: card did not save'
-            message: >-
-              Slot {{ target_slot | string | trim }} did not store a 16-character
-              card_id. Check the max length of
-              input_text.rfid_{{ target_slot | string | trim }}_card_id.
+            variables:
+              slot: '{{ target_slot | string | trim }}'
+              critical: true
+              # An install fault, not a door event: the helper would not hold a
+              # 16-character card_id. system, so it is not silenced by somebody
+              # muting their own key.
+              category: system
+              severity: urgent
+              title: 'Guardian: card did not save'
+              message: >-
+                Slot {{ target_slot | string | trim }} did not store a 16-character
+                card_id. Check the max length of
+                input_text.rfid_{{ target_slot | string | trim }}_card_id.
         - action: script.guardian_set_display
           data:
             value: DENIED_CARD
@@ -1469,16 +1602,19 @@ process_rfid_scan:
         entity_id: input_boolean.guardian_verbose_notifications
         state: 'on'
       then:
-      - action: script.guardian_notify_broadcast
+      - action: script.turn_on
         continue_on_error: true
+        target:
+          entity_id: script.guardian_notify_broadcast
         data:
-          category: security
-          severity: important
-          title: 'Guardian: card not recognised'
-          message: >-
-            An unrecognised card was presented at the {{ source }} reader.
-            result={{ scan_result }} card_id_len={{ card_id_norm | length }}
-            uid_bytes={{ (uid_raw | length + 1) // 3 if '-' in uid_raw else uid_raw | length }}.
+          variables:
+            category: security
+            severity: important
+            title: 'Guardian: card not recognised'
+            message: >-
+              An unrecognised card was presented at the {{ source }} reader.
+              result={{ scan_result }} card_id_len={{ card_id_norm | length }}
+              uid_bytes={{ (uid_raw | length + 1) // 3 if '-' in uid_raw else uid_raw | length }}.
 
 guardian_reconcile_presence:
   alias: Guardian - Reconcile Presence
@@ -1639,6 +1775,12 @@ guardian_authorize_passage:
       required: true
     source:
       required: true
+    quiet:
+      description: >-
+        Record the passage without the screen, the welcome and the lamp. For the
+        second and third card behind one PIN.
+      required: false
+      default: false
   sequence:
   - variables:
       slot_id: '{{ slot | string | trim }}'
@@ -1704,6 +1846,11 @@ guardian_authorize_passage:
     default:
     - stop: Invalid RFID source; no passage window created.
       error: true
+  - if:
+    - condition: template
+      value_template: "{{ (quiet | default(false, true) | string | lower) in ['true', 'on', '1'] }}"
+    then:
+    - stop: Recorded without announcing it; the caller announces the group once.
   - action: script.guardian_set_display
     data:
       value: GRANTED
@@ -2200,6 +2347,8 @@ guardian_clear_entry_challenge:
   sequence:
   - variables:
       origin: "{{ states('input_text.guardian_challenge_origin') | string | trim }}"
+      # The other cards read for this challenge, before the reset below.
+      also: "{{ states('input_text.guardian_mfa_also') | string }}"
   # Stop the amber hold BEFORE clearing the challenge flag. The warning script
   # waits on that flag; turning the flag off first lets it restore a near-amber
   # snapshot after auth has already cleaned up. script.turn_off aborts the wait
@@ -2213,6 +2362,9 @@ guardian_clear_entry_challenge:
       entity_id:
       - timer.guardian_entry_challenge
       - timer.guardian_mfa_window
+      # Card and PIN have been given at the portal. A phone-PIN window still
+      # waiting on the same person would raise the alarm minutes later.
+      - timer.guardian_doorbell_exit_pin_window
   - action: input_boolean.turn_off
     target:
       entity_id:
@@ -2220,6 +2372,7 @@ guardian_clear_entry_challenge:
       - input_boolean.portal_mfa_pending
       - input_boolean.guardian_challenge_card_ok
       - input_boolean.guardian_challenge_pin_ok
+      - input_boolean.guardian_doorbell_exit_pin
   - action: input_number.set_value
     target:
       entity_id: input_number.mfa_failed_attempts
@@ -2231,8 +2384,25 @@ guardian_clear_entry_challenge:
       - input_text.guardian_challenge_origin
       - input_text.pending_mfa_slot
       - input_text.pending_mfa_source
+      - input_text.guardian_doorbell_exit_slot
     data:
       value: none
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_mfa_also
+    data:
+      value: none
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_passage_ok_at
+    data:
+      value: '{{ as_timestamp(now()) | int(0) }}'
+  - action: persistent_notification.dismiss
+    continue_on_error: true
+    data:
+      notification_id: guardian_doorbell_exit_pin
   - event: guardian.entry_challenge_cleared
     event_data:
       method: "{{ method | default('unknown', true) }}"
@@ -2263,29 +2433,37 @@ guardian_clear_entry_challenge:
            ((states('sensor.guardian_rfid_slots') | string).split(',')
             | map('trim') | reject('eq', '') | list) }}
     then:
+    - variables:
+        cleared_slots: >-
+          {{ ((also | string).split(',') | map('trim')
+              | select('in', (states('sensor.guardian_rfid_slots') | string).split(',')
+                | map('trim') | reject('eq', '') | list) | list
+              + [slot | string | trim]) | unique | list }}
     - action: input_text.set_value
       continue_on_error: true
       target:
         entity_id: input_text.guardian_last_entry
       data:
-        value: "{{ slot | string | trim }}|{{ as_timestamp(now()) | int(0) }}"
-    - variables:
-        cleared_slot: "{{ slot | string | trim }}"
-    - if:
-      - condition: template
-        value_template: >-
-          {{ origin != 'inside'
-             and (states('input_select.rfid_' ~ cleared_slot ~ '_policy') | string | trim) != 'visitor'
-             and states('input_select.rfid_' ~ cleared_slot) == 'Away'
-             and 'At home' in (state_attr('input_select.rfid_' ~ cleared_slot, 'options')
-                               | default([], true) | list) }}
-      then:
-      - action: input_select.select_option
-        continue_on_error: true
-        target:
-          entity_id: input_select.rfid_{{ cleared_slot }}
-        data:
-          option: At home
+        value: "{{ cleared_slots | join(',') }}|{{ as_timestamp(now()) | int(0) }}"
+    - repeat:
+        for_each: '{{ cleared_slots }}'
+        sequence:
+        - if:
+          - condition: template
+            value_template: >-
+              {% set s = repeat.item | string | trim %}
+              {{ origin != 'inside'
+                 and (states('input_select.rfid_' ~ s ~ '_policy') | string | trim) != 'visitor'
+                 and states('input_select.rfid_' ~ s) == 'Away'
+                 and 'At home' in (state_attr('input_select.rfid_' ~ s, 'options')
+                                   | default([], true) | list) }}
+          then:
+          - action: input_select.select_option
+            continue_on_error: true
+            target:
+              entity_id: input_select.rfid_{{ repeat.item }}
+            data:
+              option: At home
   # Informational, not high priority. An answered challenge is the system working
   # as designed; only an unanswered one is an alarm. Card answers go to that
   # person; PIN answers have no slot and broadcast.
@@ -2296,31 +2474,42 @@ guardian_clear_entry_challenge:
            ((states('sensor.guardian_rfid_slots') | string).split(',')
             | map('trim') | reject('eq', '') | list) }}
     then:
-    - action: script.guardian_notify_person
+    # script.turn_on, not "action: script.guardian_notify_person": the caller
+    # still has to show GRANTED and play the welcome tone, and waiting here for
+    # a push to be delivered left the person at the keypad looking at the
+    # challenge screen after a correct PIN - for as long as the internet was
+    # slow to answer.
+    - action: script.turn_on
       continue_on_error: true
+      target:
+        entity_id: script.guardian_notify_person
       data:
-        slot: '{{ slot | string | trim }}'
-        critical: false
-        category: mine
-        severity: important
-        title: 'Guardian: entry authenticated'
-        message: >-
-          An elevated-mode opening from {{ origin if origin not in
-          ['none', 'unknown', ''] else 'an unknown direction' }} was authenticated
-          by {{ method | default('an unknown method', true) }}{{
-          ' (' ~ detail ~ ')' if detail | default('', true) | length > 0 else '' }}.
+        variables:
+          slot: '{{ slot | string | trim }}'
+          critical: false
+          category: mine
+          severity: important
+          title: 'Guardian: entry authenticated'
+          message: >-
+            An elevated-mode opening from {{ origin if origin not in
+            ['none', 'unknown', ''] else 'an unknown direction' }} was authenticated
+            by {{ method | default('an unknown method', true) }}{{
+            ' (' ~ detail ~ ')' if detail | default('', true) | length > 0 else '' }}.
     else:
-    - action: script.guardian_notify_broadcast
+    - action: script.turn_on
       continue_on_error: true
+      target:
+        entity_id: script.guardian_notify_broadcast
       data:
-        category: security
-        severity: important
-        title: 'Guardian: entry authenticated'
-        message: >-
-          An elevated-mode opening from {{ origin if origin not in
-          ['none', 'unknown', ''] else 'an unknown direction' }} was authenticated
-          by {{ method | default('an unknown method', true) }}{{
-          ' (' ~ detail ~ ')' if detail | default('', true) | length > 0 else '' }}.
+        variables:
+          category: security
+          severity: important
+          title: 'Guardian: entry authenticated'
+          message: >-
+            An elevated-mode opening from {{ origin if origin not in
+            ['none', 'unknown', ''] else 'an unknown direction' }} was authenticated
+            by {{ method | default('an unknown method', true) }}{{
+            ' (' ~ detail ~ ')' if detail | default('', true) | length > 0 else '' }}.
 
 guardian_doorbell_exit_pin_prompt:
   alias: Guardian - Doorbell Exit PIN Prompt
@@ -2351,8 +2540,7 @@ guardian_doorbell_exit_pin_prompt:
         and (states('input_select.rfid_' ~ (slot | string | trim) ~ '_notify_target')
              | string | trim) not in ['none', '', 'unknown', 'unavailable']
         and (states('input_select.rfid_' ~ (slot | string | trim) ~ '_notify_target')
-             | string | trim) in ((states('sensor.guardian_notify_targets_available')
-             | string).split(',') | map('trim') | reject('eq', '') | list) }}"
+             | string | trim) in (states.notify | map(attribute='object_id') | list) }}"
   # Guarded: the push below is not a notice about the exit window, it IS the
   # window - the PIN field that lets this person back in without an alarm. This
   # badge is the fallback for someone already at a browser, and it must not be
@@ -2564,21 +2752,25 @@ guardian_clear_doorbell_exit_pin:
            ((states('sensor.guardian_rfid_slots') | string).split(',')
             | map('trim') | reject('eq', '') | list) }}
     then:
-    - action: script.guardian_notify_person
+    # script.turn_on for the same reason as in guardian_clear_entry_challenge.
+    - action: script.turn_on
       continue_on_error: true
+      target:
+        entity_id: script.guardian_notify_person
       data:
-        slot: '{{ which }}'
-        critical: false
-        # Replaces the tagged PIN shade on the same phone. urgent for the same
-        # reason the prompt is: a level that suppressed this would leave a
-        # dead PIN field sitting on the lock screen with nothing to clear it.
-        category: mine
-        severity: urgent
-        companion: doorbell_exit_done
-        title: 'Guardian: exit confirmed'
-        message: >-
-          The doorbell-exit PIN was accepted
-          ({{ method | default('unknown', true) }}). No alarm.
+        variables:
+          slot: '{{ which }}'
+          critical: false
+          # Replaces the tagged PIN shade on the same phone. urgent for the same
+          # reason the prompt is: a level that suppressed this would leave a
+          # dead PIN field sitting on the lock screen with nothing to clear it.
+          category: mine
+          severity: urgent
+          companion: doorbell_exit_done
+          title: 'Guardian: exit confirmed'
+          message: >-
+            The doorbell-exit PIN was accepted
+            ({{ method | default('unknown', true) }}). No alarm.
 
 guardian_apply_doorbell_exit_pin:
   alias: Guardian - Apply Doorbell Exit PIN
@@ -3774,6 +3966,16 @@ guardian_refresh_notify_target_options:
   mode: queued
   max: 3
   sequence:
+  # The phones attribute, not the state. A state stops at 255 characters, so a
+  # house with several long device names lost the end of this list - and every
+  # link to a phone past the cut was reset to none by the next refresh.
+  - variables:
+      phones: >-
+        {% set raw = states('sensor.guardian_notify_targets_available') | string %}
+        {% set csv = raw.split(',') | map('trim')
+           | reject('in', ['', 'unknown', 'unavailable', 'none']) | list %}
+        {{ (state_attr('sensor.guardian_notify_targets_available', 'phones')
+            | default([], true) | list) or csv }}
   - repeat:
       for_each: "{{ (states('sensor.guardian_rfid_slots') | string).split(',') | map('trim') | reject('eq', '') | list }}"
       sequence:
@@ -3785,20 +3987,14 @@ guardian_refresh_notify_target_options:
       # options exactly as they were.
       - if:
         - condition: template
-          value_template: >-
-            {{ (states('sensor.guardian_notify_targets_available')
-                | string | trim) not in ['unknown', 'unavailable', 'none', ''] }}
+          value_template: "{{ phones | count > 0 }}"
         then:
         - action: input_select.set_options
           continue_on_error: true
           target:
             entity_id: input_select.rfid_{{ repeat.item }}_notify_target
           data:
-            options: >
-              {% set raw = states('sensor.guardian_notify_targets_available')
-                           | string | trim %}
-              {{ ['none'] + (raw.split(',') | map('trim')
-                 | reject('eq', '') | list) }}
+            options: "{{ ['none'] + phones }}"
   - repeat:
       for_each: "{{ (states('sensor.guardian_rfid_slots') | string).split(',') | map('trim') | reject('eq', '') | list }}"
       sequence:
@@ -3826,6 +4022,110 @@ guardian_refresh_notify_target_options:
           data:
             option: '{{ saved }}'
 
+# THE PHONE THAT IS NOT IN THE LIST.
+#
+# Home Assistant makes a phone's notify entity once, while it loads that phone's
+# registration, and only if the app has handed over a push address by then. An
+# app that hands it over later - notifications allowed after signing in, a token
+# that took a moment - gets the notify.mobile_app_* SERVICE straight away and no
+# entity until the registration is next loaded, normally the next restart. Every
+# list in Guardian is built from the entities, so that phone was nowhere to be
+# seen, with nothing to say why. Reloading the one registration makes the entity.
+#
+# It reloads nothing that already has its entity, and never one whose entity
+# somebody has switched off: reloading would not bring that back.
+guardian_connect_phones:
+  alias: Guardian - Connect Phones
+  description: >-
+    Reloads the registration of a phone Home Assistant has no notify entity for,
+    which is what makes it appear under Alerts go to. Administrator only.
+    Answers {ok, reason, reloaded}; reason is connected, nothing_to_do,
+    switched_off, no_address or unauthorized.
+  mode: queued
+  max: 5
+  fields:
+    phone:
+      description: >-
+        One phone, as its device id or its notify service name
+        (mobile_app_pixel_8). Empty looks at every phone.
+      required: false
+      example: mobile_app_pixel_8
+  sequence:
+  - variables:
+      only: "{{ phone | default('', true) | string | trim }}"
+      auth_allowed: >-
+        {% set uid = context.user_id | default('', true) | string | trim %}
+        {% set admins = (states('input_text.guardian_ha_admin_ids') | string).split(',')
+           | map('trim') | reject('eq', '') | reject('in', ['unknown', 'unavailable', 'none']) | list %}
+        {% set users = (states('input_text.guardian_ha_user_ids') | string).split(',')
+           | map('trim') | reject('eq', '') | reject('in', ['unknown', 'unavailable', 'none']) | list %}
+        {{ uid == '' or (admins | length) == 0 or (users | length) <= 1 or uid in admins }}
+  - if:
+    - condition: template
+      value_template: "{{ not (auth_allowed | bool) }}"
+    then:
+    - variables:
+        outcome:
+          ok: false
+          reason: unauthorized
+          reloaded: 0
+    - stop: Unauthorized.
+      response_variable: outcome
+  # Device ids of the phones asked about that have no notify entity, and apart
+  # from them the ones whose entity exists but is switched off in Home Assistant.
+  # device_entities() leaves a disabled entity out; config_entry_id() finds it.
+  - variables:
+      found: >-
+        {% set ns = namespace(waiting=[], off=[]) %}
+        {% for d in integration_entities('mobile_app') | map('device_id')
+                    | reject('none') | unique %}
+          {% set svc = 'mobile_app_' ~ (device_attr(d, 'name') | string | slugify) %}
+          {% set mine = device_entities(d) | select('match', 'notify[.]') | list %}
+          {% if only in ['', d, svc] and mine | count == 0 %}
+            {% if config_entry_id('notify.' ~ (device_attr(d, 'name') | string | slugify)) %}
+              {% set ns.off = ns.off + [d] %}
+            {% else %}
+              {% set ns.waiting = ns.waiting + [d] %}
+            {% endif %}
+          {% endif %}
+        {% endfor %}
+        {{ {'waiting': ns.waiting, 'off': ns.off} }}
+  - repeat:
+      for_each: '{{ found.waiting }}'
+      sequence:
+      - action: homeassistant.reload_config_entry
+        continue_on_error: true
+        data:
+          entry_id: >-
+            {{ integration_entities('mobile_app')
+               | select('in', device_entities(repeat.item) | list)
+               | map('config_entry_id') | reject('none') | first | default('') }}
+      # states.notify is what makes this look again when an entity arrives.
+      - wait_template: >-
+          {{ states.notify | list | count >= 0
+             and device_entities(repeat.item) | select('match', 'notify[.]') | list | count > 0 }}
+        timeout: 00:00:10
+        continue_on_timeout: true
+  - variables:
+      still: >-
+        {% set ns = namespace(n=0) %}
+        {% for d in found.waiting %}
+          {% if device_entities(d) | select('match', 'notify[.]') | list | count == 0 %}
+            {% set ns.n = ns.n + 1 %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.n }}
+  - variables:
+      outcome:
+        ok: "{{ still | int(0) == 0 and found.off | count == 0 }}"
+        reason: >-
+          {{ 'no_address' if still | int(0) > 0
+             else ('switched_off' if found.off | count > 0
+             else ('connected' if found.waiting | count > 0 else 'nothing_to_do')) }}
+        reloaded: '{{ found.waiting | count }}'
+  - stop: Phones checked.
+    response_variable: outcome
+
 # Closed-set room-lamp picker. YAML options are only none; this copies
 # sensor.guardian_lights_available onto input_select.guardian_lamp_target,
 # then restores guardian_lamp_saved. With nothing saved the target stays
@@ -3849,12 +4149,17 @@ guardian_refresh_lamp_options:
       entity_id: input_select.guardian_lamp_target
     data:
       options: >
+        {# No list yet (a template reload, or the first seconds of a start)
+           leaves the options alone. Cutting them down to none made Home
+           Assistant drop the chosen lamp each time. #}
         {% set raw = states('sensor.guardian_lights_available') | string | trim %}
+        {% set all = state_attr('sensor.guardian_lights_available', 'lights') %}
         {% if raw in ['unknown', 'unavailable', 'none', ''] %}
-          {{ ['none'] }}
+          {{ state_attr('input_select.guardian_lamp_target', 'options')
+             | default(['none'], true) | list }}
         {% else %}
-          {{ ['none'] + (raw.split(',') | map('trim')
-             | reject('eq', '') | list) }}
+          {{ ['none'] + ((all | list) if all is not none else
+             (raw.split(',') | map('trim') | reject('eq', '') | list)) }}
         {% endif %}
   - if:
     - condition: template
@@ -3863,7 +4168,9 @@ guardian_refresh_lamp_options:
         {% set saved = states('input_text.guardian_lamp_saved') | string | trim %}
         {% set options = state_attr('input_select.guardian_lamp_target', 'options')
            | default([], true) | list %}
-        {% set avail = (states('sensor.guardian_lights_available') | string).split(',')
+        {% set all = state_attr('sensor.guardian_lights_available', 'lights') %}
+        {% set avail = (all | list) if all is not none else
+           (states('sensor.guardian_lights_available') | string).split(',')
            | map('trim') | reject('eq', '') | list %}
         {{ current in ['none', '', 'unknown', 'unavailable']
            and saved not in ['none', '', 'unknown', 'unavailable']
@@ -5046,8 +5353,7 @@ guardian_notification_selftest:
       mapped_slot: >-
         {% set slots = (states('sensor.guardian_rfid_slots') | string).split(',')
                        | map('trim') | reject('eq', '') | list %}
-        {% set avail = (states('sensor.guardian_notify_targets_available')
-                        | string).split(',') | map('trim') | reject('eq', '') | list %}
+        {% set avail = states.notify | map(attribute='object_id') | list %}
         {% set ns = namespace(slot='') %}
         {% for i in slots %}
           {% set t = states('input_select.rfid_' ~ i ~ '_notify_target')
@@ -5061,8 +5367,7 @@ guardian_notification_selftest:
       live_recipients: >-
         {% set slots = (states('sensor.guardian_rfid_slots') | string).split(',')
                        | map('trim') | reject('eq', '') | list %}
-        {% set avail = (states('sensor.guardian_notify_targets_available')
-                        | string).split(',') | map('trim') | reject('eq', '') | list %}
+        {% set avail = states.notify | map(attribute='object_id') | list %}
         {% set ns = namespace(ids=[]) %}
         {% for i in slots %}
           {% set t = states('input_select.rfid_' ~ i ~ '_notify_target')
@@ -5309,13 +5614,29 @@ guardian_refresh_ha_roster:
     target:
       entity_id: input_text.guardian_ha_admin_ids
     data:
-      value: "{{ (admin_ids | default('', true) | string)[:255] }}"
+      # Whole ids only. A plain [:255] cut the eighth 32-character id in half,
+      # and half an id matches nobody.
+      value: >-
+        {% set ns = namespace(out='') %}
+        {% for i in (admin_ids | default('', true) | string).split(',') | map('trim') | reject('eq', '') %}
+          {% set next = (ns.out ~ ',' ~ i) if ns.out else i %}
+          {% if next | length <= 255 %}{% set ns.out = next %}{% endif %}
+        {% endfor %}
+        {{ ns.out }}
   - action: input_text.set_value
     continue_on_error: true
     target:
       entity_id: input_text.guardian_ha_user_ids
     data:
-      value: "{{ (user_ids | default('', true) | string)[:255] }}"
+      # Whole ids only. A plain [:255] cut the eighth 32-character id in half,
+      # and half an id matches nobody.
+      value: >-
+        {% set ns = namespace(out='') %}
+        {% for i in (user_ids | default('', true) | string).split(',') | map('trim') | reject('eq', '') %}
+          {% set next = (ns.out ~ ',' ~ i) if ns.out else i %}
+          {% if next | length <= 255 %}{% set ns.out = next %}{% endif %}
+        {% endfor %}
+        {{ ns.out }}
 
 guardian_set_house_mode:
   alias: Guardian - Set House Mode
@@ -5414,10 +5735,8 @@ guardian_slot_write:
     notify_mute) are mapped-owner, bootstrap, or single-account; name and
     notify_target stay personal including house admins; everything else is
     administrator, single-account, or bootstrap (empty admin list). Fail
-    closed. Unauthorized, invalid-slot, unknown-op, and a write that did
-    not stick stop with error: true so the panel can report a refused
-    write; there is no alarm below this. continue_on_error stays on the
-    persistent notification only.
+    closed. Every path answers with {ok, reason, live}, read back from the
+    helper after the write; there is no alarm below this.
   mode: queued
   max: 8
   fields:
@@ -5431,16 +5750,26 @@ guardian_slot_write:
       required: false
       example: ''
   sequence:
+  # WHY THIS ANSWERS INSTEAD OF RAISING. It used to refuse with
+  # `stop: ... error: true`. Home Assistant swallows that at the top level of a
+  # script called as a service - the caller sees success - so the panel waited
+  # five seconds, found the helper unchanged, and invented a reason ("the phone
+  # may have gone offline"). A response reaches the caller. Never go back to
+  # error: true here: nobody hears it.
   - variables:
+      # An INTEGER after rendering, whatever this template says. Home Assistant
+      # re-parses rendered text into a native type, so '1' comes back as 1.
+      # Building an entity id with it is fine. Comparing it needs
+      # `(which | string | trim)`, every time - see guardian_notify_person.
       which: "{{ slot | default('', true) | string | trim }}"
       which_op: "{{ op | default('', true) | string | trim | lower }}"
       # payload, never value: a script field named value is merged into
-      # input_text.set_value's own value, so the ha_user_id write can run and
-      # still leave the helper unknown. Do not use default(..., true) — that
+      # input_text.set_value's own value. Do not use default(..., true) - that
       # treats '' as missing and would turn unlink into a no-op.
+      #
+      # Same native-type rule as `which`: a key named 7 arrives as the integer
+      # 7, and slicing an integer raises. Always read it as (raw | string).
       raw: "{{ payload | default('') | string }}"
-      personal: "{{ which_op in ['name', 'notify_level', 'notify_mute', 'notify_target'] }}"
-      notify_pref: "{{ which_op in ['notify_level', 'notify_mute'] }}"
       auth_allowed: >-
         {% set uid = context.user_id | default('', true) | string | trim %}
         {% set opx = op | default('', true) | string | trim | lower %}
@@ -5460,6 +5789,20 @@ guardian_slot_write:
           {{ (notify_pref and (bootstrap or owner))
              or (not notify_pref and (uid in admins or bootstrap or (personal and owner))) }}
         {% endif %}
+  # The slot is checked FIRST, before anything is built from it.
+  - if:
+    - condition: template
+      value_template: "{{ (which | string | trim) not in ((states('sensor.guardian_rfid_slots')
+        | string).split(',') | map('trim') | reject('eq', '') | list) }}"
+    then:
+    - variables:
+        outcome:
+          ok: false
+          reason: "{{ 'not_ready' if states('sensor.guardian_rfid_slots')
+            in ['unknown', 'unavailable', 'none', ''] else 'invalid_slot' }}"
+          live: ''
+    - stop: Invalid slot.
+      response_variable: outcome
   - if:
     - condition: template
       value_template: "{{ not (auth_allowed | bool) }}"
@@ -5471,103 +5814,78 @@ guardian_slot_write:
         title: 'Guardian: not allowed'
         message: >-
           You cannot change {{ which_op }} on key {{ which }}.
+    - variables:
+        outcome:
+          ok: false
+          reason: unauthorized
+          live: ''
     - stop: Unauthorized.
-      error: true
+      response_variable: outcome
   - if:
     - condition: template
-      value_template: "{{ which not in ((states('sensor.guardian_rfid_slots') | string).split(',')
-        | map('trim') | reject('eq', '') | list) }}"
+      value_template: "{{ which_op not in ['name', 'notify_level', 'notify_mute',
+        'notify_target', 'ha_user_id', 'presence', 'policy'] }}"
     then:
-    - stop: Invalid slot.
-      error: true
+    - variables:
+        outcome:
+          ok: false
+          reason: unknown_op
+          live: ''
+    - stop: Unknown op.
+      response_variable: outcome
+  - variables:
+      # The helper this op owns, and the exact value it must hold afterwards.
+      field: >-
+        {{ {'name': 'input_text.rfid_' ~ which ~ '_name',
+            'notify_level': 'input_select.rfid_' ~ which ~ '_notify_level',
+            'notify_mute': 'input_text.rfid_' ~ which ~ '_notify_mute',
+            'notify_target': 'input_select.rfid_' ~ which ~ '_notify_target',
+            'ha_user_id': 'input_text.rfid_' ~ which ~ '_ha_user_id',
+            'presence': 'input_select.rfid_' ~ which,
+            'policy': 'input_select.rfid_' ~ which ~ '_policy'}[which_op] }}
+      want: >-
+        {% set text = raw | string %}
+        {% if which_op == 'name' %}{{ text[:32] | trim }}
+        {% elif which_op == 'ha_user_id' %}{{ text[:64] | trim }}
+        {% elif which_op == 'notify_mute' %}
+          {% set allowed = ['mine', 'security', 'access', 'presence', 'camera', 'system'] %}
+          {% set toks = text.split(',') | map('trim') | reject('eq', '') | list %}
+          {{ allowed | select('in', toks) | list | join(',') }}
+        {% elif which_op == 'notify_target' %}
+          {{ 'none' if (text | trim) in ['', 'unknown', 'unavailable'] else (text | trim) }}
+        {% else %}{{ text | trim }}{% endif %}
+      # Phones Home Assistant can reach right now, straight from the notify
+      # domain: the same closed set guardian_notify_person sends against.
+      phones: >-
+        {% set skip = ['guardian_data_log', 'persistent_notification',
+                       'guardian_alerts'] %}
+        {{ states.notify | map(attribute='object_id')
+           | reject('in', skip) | unique | list | sort }}
   - choose:
     - conditions:
       - condition: template
-        value_template: "{{ which_op == 'name' }}"
+        value_template: "{{ which_op in ['name', 'notify_mute'] }}"
       sequence:
       - action: input_text.set_value
-        continue_on_error: true
         target:
-          entity_id: input_text.rfid_{{ which }}_name
+          entity_id: input_text.rfid_{{ which }}_{{ 'name' if which_op == 'name' else 'notify_mute' }}
         data:
-          value: "{{ raw[:32] }}"
-    - conditions:
-      - condition: template
-        value_template: "{{ which_op == 'notify_level' }}"
-      sequence:
-      - if:
-        - condition: template
-          value_template: "{{ raw | trim in (state_attr('input_select.rfid_'
-            ~ which ~ '_notify_level', 'options') | default([], true) | list) }}"
-        then:
-        - action: input_select.select_option
-          target:
-            entity_id: input_select.rfid_{{ which }}_notify_level
-          data:
-            option: "{{ raw | trim }}"
-        - if:
-          - condition: template
-            value_template: "{{ (states('input_select.rfid_' ~ which
-              ~ '_notify_level') | string | trim) != (raw | trim) }}"
-          then:
-          - stop: The notification level was not saved.
-            error: true
-        else:
-        - stop: Invalid notify level.
-          error: true
-    - conditions:
-      - condition: template
-        value_template: "{{ which_op == 'notify_mute' }}"
-      sequence:
-      - action: input_text.set_value
-        continue_on_error: true
-        target:
-          entity_id: input_text.rfid_{{ which }}_notify_mute
-        data:
-          value: >-
-            {% set allowed = ['mine', 'security', 'access', 'presence', 'camera', 'system'] %}
-            {% set toks = (raw | string).split(',') | map('trim') | reject('eq', '') | list %}
-            {{ allowed | select('in', toks) | list | join(',') }}
-    - conditions:
-      - condition: template
-        value_template: "{{ which_op == 'notify_target' }}"
-      sequence:
-      - if:
-        - condition: template
-          value_template: "{{ raw | trim in (state_attr('input_select.rfid_'
-            ~ which ~ '_notify_target', 'options') | default([], true) | list) }}"
-        then:
-        - action: input_select.select_option
-          continue_on_error: true
-          target:
-            entity_id: input_select.rfid_{{ which }}_notify_target
-          data:
-            option: "{{ raw | trim }}"
-        - if:
-          - condition: template
-            value_template: "{{ (raw | trim) == 'none' }}"
-          then:
-          - action: input_text.set_value
-            continue_on_error: true
-            target:
-              entity_id: input_text.rfid_{{ which }}_notify_saved
-            data:
-              value: ''
+          value: "{{ want | string }}"
     - conditions:
       - condition: template
         value_template: "{{ which_op == 'ha_user_id' }}"
       sequence:
+      # One account per key: take it off any other key first.
       - repeat:
           for_each: "{{ (states('sensor.guardian_rfid_slots') | string).split(',')
-            | map('trim') | reject('eq', '') | reject('eq', which) | list }}"
+            | map('trim') | reject('eq', '') | reject('eq', which | string | trim) | list }}"
           sequence:
           - if:
             - condition: template
               value_template: >-
-                {% set got = states('input_text.rfid_' ~ repeat.item
-                   ~ '_ha_user_id') | string | trim %}
-                {% set got_n = '' if got in ['unknown', 'unavailable', 'none'] else got %}
-                {{ (raw[:64] | trim) != '' and got_n == (raw[:64] | trim) }}
+                {{ (want | string) != ''
+                   and (states('input_text.rfid_' ~ repeat.item ~ '_ha_user_id')
+                        | string | trim) == (want | string) }}
             then:
             - action: input_text.set_value
               continue_on_error: true
@@ -5575,71 +5893,106 @@ guardian_slot_write:
                 entity_id: input_text.rfid_{{ repeat.item }}_ha_user_id
               data:
                 value: ''
-      # A YAML input_text with no initial: starts as unknown and has never
-      # been restored. The first set_value of a real id into that state does
-      # not always stick; writing empty first establishes restore state.
-      # Never put initial: on this helper — that would unlink on every start.
-      - if:
-        - condition: template
-          value_template: >-
-            {{ (states('input_text.rfid_' ~ which ~ '_ha_user_id')
-               | string | trim) in ['unknown', 'unavailable'] }}
-        then:
-        - action: input_text.set_value
-          target:
-            entity_id: input_text.rfid_{{ which }}_ha_user_id
-          data:
-            entity_id: input_text.rfid_{{ which }}_ha_user_id
-            value: ''
       - action: input_text.set_value
         target:
           entity_id: input_text.rfid_{{ which }}_ha_user_id
         data:
-          entity_id: input_text.rfid_{{ which }}_ha_user_id
-          value: "{{ raw[:64] | trim }}"
+          value: "{{ want | string }}"
+    # Not linked. The restore mirror goes FIRST: with the select cleared and the
+    # mirror still naming a phone, a refresh landing in between reads that as "a
+    # restart dropped this link" and puts the phone straight back.
+    - conditions:
+      - condition: template
+        value_template: "{{ which_op == 'notify_target' and want == 'none' }}"
+      sequence:
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.rfid_{{ which }}_notify_saved
+        data:
+          value: ''
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.rfid_{{ which }}_notify_target
+        data:
+          option: none
+    - conditions:
+      - condition: template
+        value_template: "{{ which_op == 'notify_target' }}"
+      sequence:
+      # YAML can only declare options: [none], so a restart, a helper reload or
+      # a phone that registered a minute ago all leave a real phone missing
+      # from this list, and select_option refuses it. Add it here, on demand,
+      # instead of making somebody wait for the ten-minute refresh.
       - if:
         - condition: template
           value_template: >-
-            {% set got = states('input_text.rfid_' ~ which
-               ~ '_ha_user_id') | string | trim %}
-            {% set got_n = '' if got in ['unknown', 'unavailable', 'none'] else got %}
-            {{ got_n != (raw[:64] | trim) }}
+            {{ (want | string) not in (state_attr('input_select.rfid_' ~ which
+               ~ '_notify_target', 'options') | default([], true) | list) }}
         then:
-        - stop: The Home Assistant account was not saved.
-          error: true
-    - conditions:
-      - condition: template
-        value_template: "{{ which_op == 'presence' }}"
-      sequence:
-      - if:
-        - condition: template
-          value_template: "{{ raw | trim in (state_attr('input_select.rfid_'
-            ~ which, 'options') | default([], true) | list) }}"
-        then:
-        - action: input_select.select_option
-          continue_on_error: true
+        - if:
+          - condition: template
+            value_template: "{{ (want | string) not in phones }}"
+          then:
+          - variables:
+              outcome:
+                ok: false
+                reason: phone_not_registered
+                live: "{{ states('input_select.rfid_' ~ which ~ '_notify_target') }}"
+          - stop: That phone is not registered with Home Assistant.
+            response_variable: outcome
+        - action: input_select.set_options
           target:
-            entity_id: input_select.rfid_{{ which }}
+            entity_id: input_select.rfid_{{ which }}_notify_target
           data:
-            option: "{{ raw | trim }}"
-    - conditions:
-      - condition: template
-        value_template: "{{ which_op == 'policy' }}"
-      sequence:
-      - if:
-        - condition: template
-          value_template: "{{ raw | trim in (state_attr('input_select.rfid_'
-            ~ which ~ '_policy', 'options') | default([], true) | list) }}"
-        then:
-        - action: input_select.select_option
-          continue_on_error: true
-          target:
-            entity_id: input_select.rfid_{{ which }}_policy
-          data:
-            option: "{{ raw | trim }}"
+            options: >
+              {{ (['none'] + (state_attr('input_select.rfid_' ~ which
+                 ~ '_notify_target', 'options') | default([], true) | list)
+                 + phones) | unique | list }}
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.rfid_{{ which }}_notify_target
+        data:
+          option: "{{ want }}"
+      - action: input_text.set_value
+        continue_on_error: true
+        target:
+          entity_id: input_text.rfid_{{ which }}_notify_saved
+        data:
+          value: "{{ want }}"
+    # notify_level, presence, policy: closed lists declared in YAML.
     default:
-    - stop: Unknown op.
-      error: true
+    - if:
+      - condition: template
+        value_template: >-
+          {{ (want | string) not in (state_attr(field, 'options') | default([], true) | list) }}
+      then:
+      - variables:
+          outcome:
+            ok: false
+            reason: invalid_option
+            live: "{{ states(field) }}"
+      - stop: That is not one of the choices.
+        response_variable: outcome
+    - action: input_select.select_option
+      target:
+        entity_id: >-
+          input_select.rfid_{{ which }}{{ {'notify_level': '_notify_level', 'policy': '_policy'}.get(which_op, '') }}
+      data:
+        option: "{{ want }}"
+  # Read it back. "The service call returned" is not "the value is there".
+  - variables:
+      outcome:
+        ok: >-
+          {% set got = states(field) | string | trim %}
+          {% set got = '' if got in ['unknown', 'unavailable'] else got %}
+          {{ got == (want | string | trim) }}
+        reason: >-
+          {% set got = states(field) | string | trim %}
+          {% set got = '' if got in ['unknown', 'unavailable'] else got %}
+          {{ 'saved' if got == (want | string | trim) else 'not_saved' }}
+        live: "{{ states(field) }}"
+  - stop: Slot write finished.
+    response_variable: outcome
 
 # Carries the version of THIS FILE in a place the state machine can read.
 #
@@ -5655,7 +6008,7 @@ guardian_slot_write:
 # alias, so keep the version the final word. It is never called and does
 # nothing; running it is harmless.
 guardian_version_marker:
-  alias: Guardian - Backend Version 2.33.0
+  alias: Guardian - Backend Version 2.34.1
   description: >-
     Version marker for scripts.yaml, read by sensor.guardian_version and shown
     on More -> Diagnostics. Does nothing when run. Bump the version in this
@@ -6297,10 +6650,11 @@ guardian_set_pin:
   #
   #   1. No PIN is set yet (stored hash is not 64 chars). First install has to
   #      work - INSTALL.md section 6 tells you to run exactly this script.
-  #   2. input_boolean.guardian_pin_change_mode is on. That is the portal flow,
-  #      which has ALREADY demanded and verified the current PIN before it gets
-  #      here, and turns the boolean off immediately afterwards. Turning the
-  #      mode on from the UI does not reach this script on its own.
+  #   2. input_boolean.guardian_pin_change_mode is on AND the keypad flow has
+  #      reached its "new" step, which it only does once the current PIN has
+  #      been verified. The mode alone used to be enough, so for the forty
+  #      seconds between switching it on and typing the old PIN, a direct call
+  #      replaced the PIN without anybody knowing the old one.
   #   3. current_pin was supplied and matches.
   #
   # Comparison is script.guardian_pin_matches, the same canonical hash-and-
@@ -6315,7 +6669,8 @@ guardian_set_pin:
   - variables:
       authorised: >-
         {{ (current_check.stored | length != 64)
-           or is_state('input_boolean.guardian_pin_change_mode', 'on')
+           or (is_state('input_boolean.guardian_pin_change_mode', 'on')
+               and is_state('input_text.guardian_pin_change_step', 'new'))
            or (current_check.matches | bool) }}
   - if:
     - condition: template
@@ -6939,6 +7294,9 @@ guardian_reset_auth:
       - input_text.pending_entry_slot
       - input_text.pending_exit_slot
       - input_text.guardian_pending_direction
+      - input_text.guardian_mfa_also
+      - input_text.guardian_porch_person
+      - input_text.guardian_last_bell
       - input_text.guardian_challenge_origin
       - input_text.guardian_pin_change_step
       - input_text.guardian_doorbell_exit_slot

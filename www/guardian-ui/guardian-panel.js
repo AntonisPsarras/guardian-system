@@ -58,10 +58,10 @@
  * nothing makes them arrive together, so "the panel is new" says nothing about
  * scripts.yaml or packages/. When these disagree the panel says so instead of
  * letting old logic answer new questions. */
-const GUARDIAN_UI_VERSION = '2.33.0';
+const GUARDIAN_UI_VERSION = '2.34.1';
 
 /* What configuration.yaml ASKED the browser to load, read back off this module's
- * own URL (`/local/guardian-ui/guardian-panel.js?v=2.33.0`).
+ * own URL (`/local/guardian-ui/guardian-panel.js?v=2.34.1`).
  *
  * THIS IS THE THIRD NUMBER, AND WITHOUT IT DIAGNOSTICS GIVES THE WRONG REMEDY.
  * Until now the panel knew two things: the version compiled into the file it is
@@ -286,6 +286,7 @@ const E = {
   challengeOrigin: 'input_text.guardian_challenge_origin',
   // Written by process_rfid_scan on every card scan; read-only here.
   lastScan: 'input_text.guardian_last_scan',
+  lastOpening: 'input_text.guardian_last_opening',
   lastEntry: 'input_text.guardian_last_entry',
   challengeSeconds: 'input_number.guardian_entry_challenge_seconds',
   challengeCardOk: 'input_boolean.guardian_challenge_card_ok',
@@ -448,6 +449,7 @@ const INTERNALS = [
   /* First, because it is the row to read when a key "was refused": reader,
    * slot, verdict, reported and stored counter, rotate and window. */
   [E.lastScan, 'Last card scan'],
+  [E.lastOpening, 'Last door opening'],
   [E.lastEntry, 'Last completed entry'],
   [E.display, 'Portal display state'],
   [E.displaySeq, 'Display sequence'],
@@ -2149,8 +2151,12 @@ function slotIds(hass) {
   return ids.length ? ids : [];
 }
 
+/* The attribute first: a state stops at 255 characters, a list does not. */
 function notifyTargetIds(hass) {
-  return String(st(hass, E.notifyTargets, '')).split(',').map((s) => s.trim()).filter(Boolean);
+  const list = attr(hass, E.notifyTargets, 'phones', null);
+  if (Array.isArray(list)) return list.map((x) => String(x).trim()).filter(Boolean);
+  return String(st(hass, E.notifyTargets, '')).split(',').map((s) => s.trim())
+    .filter((s) => s && !['unknown', 'unavailable', 'none'].includes(s));
 }
 
 function isLinkedNotify(target) {
@@ -2257,9 +2263,55 @@ function canEditNotifyPrefs(hass, slot) {
   return !!(mapped && uid && mapped === uid);
 }
 
-function isAuthRefused(err) {
-  const msg = String((err && (err.message || err.error)) || err || '');
-  return /unauthorized/i.test(msg);
+/* What guardian_slot_write answered, in words. The panel used to guess: any
+ * phone that did not stick "may have gone offline", which sent a household
+ * looking at a healthy phone for a fault in the script. Say what the backend
+ * said, and nothing it did not say. */
+function slotRefusal(r) {
+  const reason = String((r && r.reason) || '');
+  if (reason === 'unauthorized') {
+    return 'Your Home Assistant account is not allowed to change this. Ask an administrator, or the person this key belongs to.';
+  }
+  if (reason === 'phone_not_registered') {
+    return 'Home Assistant does not know that phone right now. Open the Home Assistant app on it, then pick it again.';
+  }
+  if (reason === 'not_ready') {
+    return 'Guardian’s key slots have not loaded in Home Assistant yet. Wait a minute after a restart, then try again.';
+  }
+  if (reason === 'not_saved') {
+    return `Home Assistant accepted the change but did not keep it. It still reads “${String(r.live || 'empty')}”.`;
+  }
+  if (reason === 'error') return `Home Assistant reported: ${String(r.detail || 'an error')}`;
+  if (reason === 'no_answer') {
+    return 'scripts.yaml in Home Assistant is older than this panel, so nothing was saved. Copy the new file over and reload scripts.';
+  }
+  return 'Guardian’s files in Home Assistant do not match this panel. Open More → Diagnostics to see which one is out of date.';
+}
+
+function connectPhoneSheet(r, name) {
+  const reason = String((r && r.reason) || '');
+  if (r && r.ok) {
+    return {
+      tone: 'ok',
+      title: `${name} is connected`,
+      body: 'Pick it under Alerts go to, then send a test alert.',
+    };
+  }
+  if (reason === 'no_address') {
+    return {
+      tone: 'warn',
+      title: `${name} cannot get alerts yet`,
+      body: 'The app on that phone has not given Home Assistant a way to send to it. On that phone, allow notifications for the Home Assistant app in the phone’s own settings, close the app fully and open it again. Then press Connect once more.',
+    };
+  }
+  if (reason === 'switched_off') {
+    return {
+      tone: 'warn',
+      title: `${name} is switched off in Home Assistant`,
+      body: 'Its notification entity has been disabled. In Home Assistant open Settings → Devices & services → Mobile App → that phone, and enable it.',
+    };
+  }
+  return { tone: 'warn', title: 'That did not work', body: slotRefusal(r) };
 }
 
 function notifyMuteCsv(hass, id, token, on) {
@@ -2611,6 +2663,15 @@ function buildSecurity(hass, m) {
     };
   }
   if (elevated) {
+    // Automation "Guardian: Door Left Open": the clock runs from the door opening
+    // or from the mode coming on, whichever was later.
+    if (st(hass, E.doorContact) === 'on') {
+      return {
+        key: 'elevated', tone: 'warn', eyebrow: 'Elevated', title: 'The front door is open',
+        body: 'Super surveillance is on. A door left open for five minutes becomes a full alarm.',
+        elevated, armed, scheduled,
+      };
+    }
     let body = 'Super surveillance is on. Every card scan raises a PIN challenge.';
     if (armed && matching.length === 1) {
       body = `Super surveillance is on, and ${matching[0].label} is in its window until ${until}. Every card scan raises a PIN challenge.`;
@@ -2638,6 +2699,7 @@ function buildSecurity(hass, m) {
 const FAULT_COPY = {
   DOORBELL: ['Doorbell offline', 'The exterior reader and the doorbell button are not responding.'],
   CAMERA: ['Camera unavailable', 'The door camera is not reporting, so the lamp cannot be measured.'],
+  HANDLE: ['The door handle sensor is stuck', 'It has read "pressed" for over two minutes with the door shut. Check that nothing is hanging on the handle and that the sensor housing has not slipped. Door direction ignores the handle until it reads normally.'],
   LUMA: ['Light measurement is broken', 'Three ambient samples in a row produced no usable reading, so the lamp is running on sun elevation alone. One miss is routine and is not reported here.'],
   IMU: ['Portal IMU fault', 'The door motion sensor is unhealthy, so inside/outside direction is less reliable.'],
 };
@@ -3171,6 +3233,32 @@ function slotWriteData(slot, op, value) {
   return { slot: String(slot || ''), op: String(op), payload };
 }
 
+/* The one door to a key's settings. Always resolves to {ok, reason, live}, read
+ * back by the script itself, and never throws.
+ *
+ * There is deliberately no second attempt from here when the script says no.
+ * The panel used to follow every write with a direct input_text.set_value /
+ * input_select.select_option on the same helper. That hid a script which had
+ * stopped working for every key, and it also carried out writes the script had
+ * just refused because this account is not allowed to make them. */
+async function askSlotWrite(hass, slot, op, value) {
+  try {
+    const raw = await hass.callWS({
+      type: 'call_service',
+      domain: 'script',
+      service: 'guardian_slot_write',
+      service_data: slotWriteData(slot, op, value),
+      return_response: true,
+    });
+    const payload = (raw && raw.response) || raw || {};
+    const r = payload.guardian_slot_write || payload;
+    if (typeof r.ok !== 'boolean') return { ok: false, reason: 'no_answer', live: '' };
+    return { ok: r.ok, reason: String(r.reason || ''), live: r.live == null ? '' : String(r.live) };
+  } catch (err) {
+    return { ok: false, reason: 'error', live: '', detail: String((err && (err.message || err.error)) || err) };
+  }
+}
+
 const ACTIONS = {
   toggleBoolean: (hass, id, on) =>
     hass.callService('input_boolean', on ? 'turn_on' : 'turn_off', {}, { entity_id: resolve(hass, id) }),
@@ -3181,36 +3269,14 @@ const ACTIONS = {
   setSelect: (hass, id, option) =>
     hass.callService('input_select', 'select_option', { option }, { entity_id: resolve(hass, id) }),
 
-  setText: (hass, id, value) => {
+  setText: async (hass, id, value) => {
     const slot = rfidSlotFromEntity(id);
     if (slot && /_name$/.test(String(id || ''))) {
-      return hass.callService('script', 'guardian_slot_write',
-        slotWriteData(slot, 'name', value));
+      const r = await askSlotWrite(hass, slot, 'name', value);
+      if (!r.ok) throw new Error(slotRefusal(r));
+      return r;
     }
     return hass.callService('input_text', 'set_value', { value }, { entity_id: resolve(hass, id) });
-  },
-
-  /* Per-person notification preferences. Two entries rather than one because
-   * they write two different helper domains; both are plain writes to
-   * rfid_N_notify_* and nothing else, which keeps them inside the rule this
-   * list exists to make checkable. */
-  setNotifyLevel: (hass, slot, option) =>
-    hass.callService('script', 'guardian_slot_write',
-      slotWriteData(slot, 'notify_level', option)),
-
-  /* Read-modify-write on ONE comma-separated helper, so the current value has
-   * to come from live hass state at the moment of the tap - not from whatever
-   * the mute list was when this row was rendered. Toggling two categories
-   * quickly against a stale snapshot would have the second write undo the
-   * first, which reads to the household as a switch that will not stay off. */
-  setNotifyCategory: (hass, id, token, on) => {
-    /* The helper stores what is OFF, so switching a category on removes it.
-     * Only ever write tokens the panel knows, in a fixed order. A stray value
-     * from a hand-edited helper is dropped here rather than preserved. */
-    const csv = notifyMuteCsv(hass, id, token, on);
-    const slot = rfidSlotFromEntity(id);
-    return hass.callService('script', 'guardian_slot_write',
-      slotWriteData(slot, 'notify_mute', csv));
   },
 
   clearBooleans: (hass, ids) => Promise.all((ids || []).map((id) =>
@@ -3233,62 +3299,7 @@ const ACTIONS = {
 
   clearSlot: (hass, slot) => hass.callService('script', 'guardian_clear_rfid_slot', { slot: String(slot) }),
 
-  slotWrite: (hass, slot, op, value) =>
-    hass.callService('script', 'guardian_slot_write', slotWriteData(slot, op, value)),
-
-  /* The script path is still required (auth, one-account-per-key). It is not
-   * sufficient: a YAML input_text that has never left unknown does not always
-   * accept set_value from inside a script whose fields once included value.
-   * This writes the exact entity id the picker verifies, after seeding empty
-   * when the live state is still unknown. */
-  persistHaUser: async (hass, slot, want) => {
-    const entityId = `input_text.rfid_${String(slot || '')}_ha_user_id`;
-    const payload = want == null ? '' : String(want);
-    const others = [];
-    if (payload) {
-      slotIds(hass).forEach((id) => {
-        if (String(id) === String(slot)) return;
-        const other = `input_text.rfid_${id}_ha_user_id`;
-        const s = hass && hass.states && hass.states[other];
-        if (s && linkedHaUserId(s.state) === payload) {
-          others.push(hass.callService('input_text', 'set_value',
-            { value: '' }, { entity_id: other }));
-        }
-      });
-    }
-    await Promise.all(others);
-    const cur = hass && hass.states && hass.states[entityId];
-    const live = cur ? String(cur.state) : '';
-    if (['unknown', 'unavailable'].includes(live)) {
-      await hass.callService('input_text', 'set_value',
-        { value: '' }, { entity_id: entityId });
-    }
-    return hass.callService('input_text', 'set_value',
-      { value: payload }, { entity_id: entityId });
-  },
-
-  /* Same reason as persistHaUser: the script is required for auth, and is not
-   * sufficient when a live scripts.yaml still binds raw from a field named
-   * value. Direct select_option / set_value on the exact YAML id is what
-   * the picker verifies. Do not resolve() these ids. */
-  persistNotifyLevel: (hass, slot, option) => {
-    const entityId = `input_select.rfid_${String(slot || '')}_notify_level`;
-    return hass.callService('input_select', 'select_option',
-      { option: String(option || '') }, { entity_id: entityId });
-  },
-
-  persistNotifyMute: async (hass, slot, want) => {
-    const entityId = `input_text.rfid_${String(slot || '')}_notify_mute`;
-    const payload = want == null ? '' : String(want);
-    const cur = hass && hass.states && hass.states[entityId];
-    const live = cur ? String(cur.state) : '';
-    if (['unknown', 'unavailable'].includes(live)) {
-      await hass.callService('input_text', 'set_value',
-        { value: '' }, { entity_id: entityId });
-    }
-    return hass.callService('input_text', 'set_value',
-      { value: payload }, { entity_id: entityId });
-  },
+  slotWrite: (hass, slot, op, value) => askSlotWrite(hass, slot, op, value),
 
   setHouseMode: (hass, mode, on) =>
     hass.callService('script', 'guardian_set_house_mode', { mode: String(mode), enabled: !!on }),
@@ -3341,6 +3352,24 @@ const ACTIONS = {
       });
     }
     return Promise.resolve(null);
+  },
+
+  /* {ok, reason}, never a throw: the sheet says what to do next either way. */
+  connectPhone: async (hass, id) => {
+    try {
+      const raw = await hass.callWS({
+        type: 'call_service',
+        domain: 'script',
+        service: 'guardian_connect_phones',
+        service_data: { phone: String(id) },
+        return_response: true,
+      });
+      const payload = (raw && raw.response) || raw || {};
+      const r = payload.guardian_connect_phones || payload;
+      return typeof r.ok === 'boolean' ? r : { ok: false, reason: 'no_answer' };
+    } catch (err) {
+      return { ok: false, reason: 'error', detail: String((err && (err.message || err.error)) || err) };
+    }
   },
 
   /* Response-carrying, like applyDoorbellExitPin below: the sheet reports what
@@ -3483,6 +3512,9 @@ function navRow(title, sub, navArg, opts = {}) {
 }
 
 function lightObjectIds(hass) {
+  // The attribute is the whole list; the state stops at 255 characters.
+  const all = attr(hass, E.lightsAvailable, 'lights', null);
+  if (Array.isArray(all)) return all.map((x) => String(x).trim()).filter(Boolean);
   return String(st(hass, E.lightsAvailable, '')).split(',').map((s) => s.trim()).filter(Boolean);
 }
 
@@ -3517,6 +3549,8 @@ function lampTargetSelect(hass) {
 }
 
 function presenceTrackerIds(hass) {
+  const all = attr(hass, E.presenceTrackersAvailable, 'trackers', null);
+  if (Array.isArray(all)) return all.map((x) => String(x).trim()).filter(Boolean);
   return String(st(hass, E.presenceTrackersAvailable, '')).split(',').map((s) => s.trim()).filter(Boolean);
 }
 
@@ -3527,11 +3561,64 @@ function notifyPhoneLabel(hass, objectId) {
   return objectId.replace(/^mobile_app_/, '').replace(/_/g, ' ');
 }
 
+/* Every Companion app signed in to this Home Assistant, by device, with its
+ * notify entity when it has one. Home Assistant only makes that entity if the app
+ * had given it a push address when the registration was loaded, so a phone can be
+ * signed in, have a dozen sensors, and be missing from every list of places to
+ * send to. Keyed on hass.entities, which is replaced only when the registry is. */
+const PHONE_CACHE = new WeakMap();
+function companionPhones(hass) {
+  const entities = hass && hass.entities;
+  const devices = hass && hass.devices;
+  if (!entities || !devices) return [];
+  let phones = PHONE_CACHE.get(entities);
+  if (!phones) {
+    phones = new Map();
+    Object.values(entities).forEach((e) => {
+      if (!e || e.platform !== 'mobile_app' || !e.device_id) return;
+      const p = phones.get(e.device_id) || { id: e.device_id, notify: '' };
+      if (String(e.entity_id).startsWith('notify.')) p.notify = String(e.entity_id).slice(7);
+      phones.set(e.device_id, p);
+    });
+    PHONE_CACHE.set(entities, phones);
+  }
+  const live = notifyTargetIds(hass);
+  return [...phones.values()].map((p) => {
+    const d = devices[p.id] || {};
+    return {
+      ...p,
+      name: String(d.name_by_user || d.name || 'A phone'),
+      ready: !!p.notify && live.includes(p.notify),
+    };
+  });
+}
+
+/* The phone Home Assistant itself files under an account: its person entity
+ * names both the account and the trackers. */
+function phoneOfUser(hass, userId) {
+  if (!userId || !hass || !hass.states || !hass.entities) return null;
+  const person = Object.keys(hass.states).find((id) => id.startsWith('person.')
+    && attr(hass, id, 'user_id', '') === userId);
+  if (!person) return null;
+  const mine = (attr(hass, person, 'device_trackers', []) || [])
+    .map((id) => (hass.entities[id] || {}).device_id).filter(Boolean);
+  const phones = companionPhones(hass).filter((p) => mine.includes(p.id));
+  return phones.find((p) => p.ready) || phones[0] || null;
+}
+
+function connectPhoneBtn(phone, ui = {}) {
+  const busy = ui.phoneBusy === phone.id;
+  return btn(busy ? 'Connecting…' : 'Connect', 'connectPhone', { id: phone.id, name: phone.name },
+    { sm: true, icon: 'mdi:cellphone-link', disabled: !!ui.phoneBusy });
+}
+
+/* The select's own options plus every phone Home Assistant can reach now. The
+ * options go back to [none] on every restart, and guardian_slot_write adds a
+ * missing phone itself, so a phone that is reachable is a phone to offer. */
 function notifySelectOptions(hass, slot) {
   const raw = attr(hass, slot.notifyEntity, 'options', null);
-  const allowed = (Array.isArray(raw) ? raw : []).map((x) => String(x).trim()).filter(Boolean);
-  if (!allowed.includes('none')) allowed.unshift('none');
-  return allowed;
+  const own = (Array.isArray(raw) ? raw : []).map((x) => String(x).trim()).filter(Boolean);
+  return [...new Set(['none', ...own, ...notifyTargetIds(hass)])];
 }
 
 function notifyOptionsStale(hass) {
@@ -3555,16 +3642,26 @@ function notifyOptionsStale(hass) {
 function notifyTargetSelect(slot, hass, ui = {}) {
   const allowed = notifySelectOptions(hass, slot);
   const current = allowed.includes(slot.notifyTarget) ? slot.notifyTarget : 'none';
-  const pending = notifyTargetIds(hass).some((p) => !allowed.includes(p));
-  const linkState = ui.notifyLinkError === slot.id ? 'error' : '';
-  const hint = linkState === 'error'
-    ? `Home Assistant would not accept that phone — it may have gone offline. ${pending ? 'Refreshing the list…' : 'Try again in a moment.'}`
-    : current === 'none' ? 'Not linked — alerts about this key go to everyone'
-      : pending ? 'Updating the phone list from Home Assistant…' : '';
+  /* Gone the moment the phone that failed is the phone that is linked, however
+   * that came about - a second try, another browser, a restore after restart. */
+  const failed = ui.notifyLinkError && ui.notifyLinkError.slot === slot.id
+    && ui.notifyLinkError.want !== current ? ui.notifyLinkError : null;
+  const linkState = failed ? 'error' : '';
+  const hint = failed
+    ? failed.text
+    : current === 'none'
+      ? 'Not linked — alerts about this key go to everyone. A phone is listed once the Home Assistant app on it is signed in to this Home Assistant.'
+      : '';
+  /* Signed in, but Home Assistant has nothing to send through. Shown rather than
+   * left out: a phone that is simply missing from this list says nothing about
+   * why, or what to do. */
+  const waiting = companionPhones(hass).filter((p) => !p.ready);
   return {
+    waiting: current === 'none' ? waiting : [],
     select: `<select class="field" aria-label="Alerts go to" data-field="setNotifyTarget"
       data-arg="${arg({ id: slot.notifyEntity, slot: slot.id })}">
       ${allowed.map((id) => `<option value="${esc(id)}"${id === current ? ' selected' : ''}>${esc(notifyPhoneLabel(hass, id))}</option>`).join('')}
+      ${waiting.map((p) => `<option value="" disabled>${esc(p.name)} — not connected yet</option>`).join('')}
     </select>`,
     hint,
     hintTone: linkState === 'error' ? 'alarm' : '',
@@ -6124,9 +6221,11 @@ function slotCard(slot, m, ui = {}, hass) {
   if (slot.haUserId && !linkedUser) {
     userOpts.push({ id: slot.haUserId, name: slot.haUserId });
   }
-  const userLinkError = ui.slotUserError === slot.id;
-  const userHint = userLinkError
-    ? `${slot.haUserEntity} · wanted ${ui.slotUserWant === '' ? '(empty)' : (ui.slotUserWant || '(empty)')} · live ${ui.slotUserLive || '(missing)'}`
+  const userFailed = ui.slotUserError && ui.slotUserError.slot === slot.id
+    && ui.slotUserError.want !== slot.haUserId ? ui.slotUserError : null;
+  const userLinkError = !!userFailed;
+  const userHint = userFailed
+    ? userFailed.text
     : (slot.haUserId
       ? (linkedUser
         ? `${linkedUser.name} can edit this key and its notifications.`
@@ -6134,9 +6233,9 @@ function slotCard(slot, m, ui = {}, hass) {
       : (isSingleAccount(hass)
         ? 'Optional until a second Home Assistant account exists.'
         : 'Unassigned — only an administrator can edit this key.'));
-  const suggest = (ui.haUserNotify && slot.haUserId && ui.haUserNotify[slot.haUserId]) || '';
-  const suggestHint = suggest && !slot.hasNotify
-    ? `Their Companion app looks like ${suggest}. Pick it under Alerts go to.`
+  const theirs = slot.hasNotify ? null : phoneOfUser(hass, slot.haUserId);
+  const suggestHint = theirs && theirs.ready
+    ? `Their phone looks like ${notifyPhoneLabel(hass, theirs.notify)}. Pick it under Alerts go to.`
     : '';
 
   if (!editable) {
@@ -6175,6 +6274,9 @@ function slotCard(slot, m, ui = {}, hass) {
     </select>`, { hint: userHint, hintTone: userLinkError ? 'alarm' : '' }) : ''}
       ${suggestHint ? note(suggestHint, 'info', 'mdi:cellphone-link') : ''}
       ${slotField('Alerts go to', notify.select, { hint: notify.hint, hintTone: notify.hintTone })}
+      ${notify.waiting.map((p) => `${note(`${p.name} is signed in, but Home Assistant has no way to send it alerts yet.${
+    house ? '' : ' Ask an administrator to connect it.'}`, 'warn', 'mdi:cellphone-off')}${
+    house ? connectPhoneBtn(p, ui) : ''}`).join('')}
       ${slotField('Card security', pill(prot.label, prot.tone),
     { hint: prot.hint, hintTone: slot.protection === 'u' ? 'warn' : '' })}
       ${navRow('Notifications', notifySummary(slot),
@@ -7577,7 +7679,7 @@ function installCard(m) {
  * target and the live notify domain - so this page and a real door event cannot
  * come to different conclusions. Occupied slots only: an empty slot with no
  * phone linked is not a fault, it is an empty slot. */
-function routingCard(m, hass) {
+function routingCard(m, hass, ui = {}) {
   const live = notifyTargetIds(hass);
   const used = m.slots.filter((s) => s.occupied);
   if (!used.length) {
@@ -7610,14 +7712,18 @@ function routingCard(m, hass) {
       ? live.map((id) => notifyPhoneLabel(hass, id)).join(', ')
       : 'None',
     pill(String(live.length), live.length ? 'ok' : 'alarm')),
+    companionPhones(hass).filter((p) => !p.ready).map((p) => row(p.name,
+      'Signed in, but Home Assistant has no way to send it alerts yet',
+      isHouseAdmin(hass) ? connectPhoneBtn(p, ui) : pill('Not connected', 'warn'),
+      { toneName: 'warn' })).join(''),
   ].join(''));
 }
 
-function viewDiagnostics(m, hass) {
+function viewDiagnostics(m, hass, ui = {}) {
   return stack([
     pageHead('Diagnostics'),
     installCard(m),
-    routingCard(m, hass),
+    routingCard(m, hass, ui),
     card('Faults', m.faults.length
       ? m.faults.map((f) => row(f.title, f.body, pill(f.token, 'warn'), { toneName: 'warn' })).join('')
       : row('All clear', 'Every subsystem Guardian watches is reporting',
@@ -7910,9 +8016,10 @@ const LIVE_EVENTS = [
     tone: 'pass', icon: 'mdi:arrow-right-bold-box-outline', cat: 'door',
     title: 'Door opened from inside', sub: '',
   })],
-  ['guardian.door_opened_from_outside', () => ({
+  ['guardian.door_opened_from_outside', (d) => ({
     tone: 'pass', icon: 'mdi:arrow-left-bold-box-outline', cat: 'door',
-    title: 'Door opened from outside', sub: '',
+    title: d && d.reason === 'let_in' ? 'Let in by somebody inside' : 'Door opened from outside',
+    sub: d && d.reason === 'let_in' ? 'The handle turned just after a card was accepted at the doorbell.' : '',
   })],
   ['guardian.door_direction_unknown', () => ({
     tone: 'warn', icon: 'mdi:help-box-outline', cat: 'door',
@@ -7922,7 +8029,10 @@ const LIVE_EVENTS = [
   ['guardian.presence_corrected', (d) => ({
     tone: 'info', icon: 'mdi:account-sync-outline', cat: 'presence',
     title: 'Presence corrected',
-    sub: d ? `${d.name || `Key ${d.slot}`} was "${d.from}", scanned at the ${d.source === 'doorbell' ? 'doorbell' : 'interior portal'}, now "${d.to}".` : '',
+    sub: !d ? ''
+      : d.source === 'door_closed'
+        ? `${d.name || `Key ${d.slot}`} scanned out but shut the door from inside with nobody else home, now "${d.to}".`
+        : `${d.name || `Key ${d.slot}`} was "${d.from}", scanned at the ${d.source === 'doorbell' ? 'doorbell' : 'interior portal'}, now "${d.to}".`,
   })],
   ['guardian.entry_challenge_started', (d) => ({
     tone: 'warn', icon: 'mdi:shield-alert-outline', cat: 'access',
@@ -8241,16 +8351,14 @@ class GuardianPanel extends HTMLElement {
       probeSun: null,
       probeUnusable: false,
       savedFlash: '',
-      /* Slot id whose last Alerts go to pick did not stick, so the card can say
-       * so instead of showing a phone the backend never accepted. */
-      notifyLinkError: '',
-      /* Same idea for the Home Assistant account picker: a fire-and-forget
-       * write left the select showing a person the helper never stored. */
-      slotUserError: '',
-      slotUserWant: '',
-      slotUserLive: '',
+      /* {slot, want, text} for the last Alerts go to pick that did not stick,
+       * so the card can say why instead of showing a phone the backend never
+       * accepted. */
+      notifyLinkError: null,
+      /* The same for the Home Assistant account picker. */
+      slotUserError: null,
       haUsers: [],
-      haUserNotify: {},
+      phoneBusy: '',
       /* Whose notification preferences the personAlerts page is showing. Set
        * by the nav action that opens it. */
       alertsSlot: '',
@@ -8317,6 +8425,23 @@ class GuardianPanel extends HTMLElement {
     });
   }
 
+  /* Save one setting on one key, then wait for this browser to hear about it so
+   * the control does not flick back to the old value for a moment. The script's
+   * own answer decides success; the wait never does. */
+  async _saveSlot(slot, op, want, entityId) {
+    const r = await ACTIONS.slotWrite(this._hass, slot, op, want);
+    if (r.ok && entityId) await this._awaitState(entityId, want, 1500);
+    return r;
+  }
+
+  _slotSheet(r) {
+    this._ui.sheet = {
+      tone: r.reason === 'unauthorized' ? 'warn' : 'alarm',
+      title: r.reason === 'unauthorized' ? 'Those settings belong to someone else.' : 'That was not saved',
+      body: slotRefusal(r),
+    };
+  }
+
   _maybeRefreshLampOptions() {
     const hass = this._hass;
     if (!hass || !lampOptionsStale(hass)) return;
@@ -8331,7 +8456,7 @@ class GuardianPanel extends HTMLElement {
     if (!hass || typeof hass.callWS !== 'function') return;
     if (!haUser(hass).isAdmin) return;
     const now = Date.now();
-    if (this._rosterAt && now - this._rosterAt < 60000) return;
+    if (this._rosterAt && (document.hidden || now - this._rosterAt < 60000)) return;
     this._rosterAt = now;
     hass.callWS({ type: 'config/auth/list' }).then(async (list) => {
       const people = (Array.isArray(list) ? list : []).filter((x) => x && x.id
@@ -8351,18 +8476,6 @@ class GuardianPanel extends HTMLElement {
       try {
         await ACTIONS.refreshHaRoster(hass, adminIds, userIds);
       } catch (err) { /* roster write is best effort */ }
-      const phones = {};
-      try {
-        const entries = await hass.callWS({ type: 'config_entries/get', domain: 'mobile_app' });
-        (Array.isArray(entries) ? entries : []).forEach((ent) => {
-          const uid = String((ent && ent.data && ent.data.user_id) || '');
-          const title = String((ent && (ent.title || (ent.data && ent.data.device_name))) || '');
-          if (!uid || !title) return;
-          const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
-          if (slug) phones[uid] = `mobile_app_${slug}`;
-        });
-      } catch (err) { /* Companion lookup is a hint, not a requirement */ }
-      this._ui.haUserNotify = phones;
       this._schedule(true);
     }).catch(() => { /* older HA, or this login cannot list users */ });
   }
@@ -8387,6 +8500,7 @@ class GuardianPanel extends HTMLElement {
     window.addEventListener('resize', this._onResize);
     this._onVis = () => {
       if (document.visibilityState === 'hidden') this._flushLiveText();
+      else if (this._stale) this._schedule(true);
     };
     this._onPageHide = () => { this._flushLiveText(); };
     /* Losing the window mid-hold cancels it. pointerup and pointercancel cover
@@ -8405,6 +8519,8 @@ class GuardianPanel extends HTMLElement {
 
   disconnectedCallback() {
     clearInterval(this._tick);
+    clearTimeout(this._drawTimer);
+    this._drawTimer = null;
     clearTimeout(this._liveTimer);
     clearTimeout(this._lightTimer);
     clearTimeout(this._enterTimer);
@@ -8615,11 +8731,39 @@ class GuardianPanel extends HTMLElement {
     customElements.whenDefined('ha-camera-stream').then(() => this._schedule(true));
   }
 
+  /* Home Assistant hands this panel a new hass object for every state change in
+   * the house, a power meter's included, and each one used to rebuild the whole
+   * model and view. Background updates are now limited to about four a second,
+   * and stop altogether while nobody can see the page.
+   *
+   * Nothing a person does waits for that. force is every tap, sheet and saved
+   * value; and for two seconds after a touch, updates are drawn as they arrive,
+   * so a control still moves the moment Home Assistant confirms it. */
   _schedule(force = false) {
     if (force) this._lastView = '<force>';
     if (this._pending) return;
+    const now = Date.now();
+    if (!force && now >= (this._touchedUntil || 0)) {
+      // Not the first draw: a panel opened in the background has nothing to show
+      // yet, and must not depend on one event arriving to become visible.
+      if (document.hidden && this._drawnAt) { this._stale = true; return; }
+      const wait = 250 - (now - (this._drawnAt || 0));
+      if (wait > 0 && wait <= 250) {
+        if (!this._drawTimer) {
+          this._drawTimer = setTimeout(() => { this._drawTimer = null; this._schedule(); }, wait);
+        }
+        return;
+      }
+    }
+    clearTimeout(this._drawTimer);
+    this._drawTimer = null;
     this._pending = true;
-    requestAnimationFrame(() => { this._pending = false; this._render(); });
+    requestAnimationFrame(() => {
+      this._pending = false;
+      this._stale = false;
+      this._drawnAt = Date.now();
+      this._render();
+    });
   }
 
   _scheme() {
@@ -8681,7 +8825,9 @@ class GuardianPanel extends HTMLElement {
       }
       this._schedule();
     });
+    sr.addEventListener('keydown', () => { this._touchedUntil = Date.now() + 2000; }, true);
     sr.addEventListener('pointerdown', (e) => {
+      this._touchedUntil = Date.now() + 2000;
       this._onHoldStart(e);
       this._onWheelStart(e);
       this._onTuneStart(e);
@@ -8874,7 +9020,7 @@ class GuardianPanel extends HTMLElement {
       if (page === 'doorbell') return viewDoorbell(m, hass);
       if (page === 'notifications') return viewNotifications(hass, m);
       if (page === 'install') return viewInstall(m, hass, this._cfg, this._ui);
-      if (page === 'diagnostics') return viewDiagnostics(m, hass);
+      if (page === 'diagnostics') return viewDiagnostics(m, hass, this._ui);
       if (page === 'internals') return viewInternals(hass);
       if (page === 'reset') return viewReset();
       return viewMoreIndex(m, hass);
@@ -9514,6 +9660,14 @@ class GuardianPanel extends HTMLElement {
     }
   }
 
+  /* Leaving a page lets go of its text field. The view holds still while a field
+   * has focus, and a tap on a button does not move focus in every browser, so
+   * the title could change over a page that did not. Its text is saved first. */
+  _releaseField() {
+    const focused = this.shadowRoot && this.shadowRoot.activeElement;
+    if (focused && focused.tagName === 'INPUT') focused.blur();
+  }
+
   /* Ask the sampler's own tree again and repaint the answer, without waiting for
    * a full render. Two things suspend that render - a focused range input and a
    * finger on a tuner - and both are exactly when the answer needs to move.
@@ -9729,7 +9883,7 @@ class GuardianPanel extends HTMLElement {
            * because pages have no URL of their own here; kept when navigating
            * away so Back onto the same page still knows who it was showing. */
           if (a.slot != null) this._ui.alertsSlot = String(a.slot);
-          if (moved) { this._enterSeq++; this._clearLampProbe(); this._clearTuneUnlock(); }
+          if (moved) { this._enterSeq++; this._clearLampProbe(); this._clearTuneUnlock(); this._releaseField(); }
           localStorage.setItem('guardian-ui.tab', this._ui.tab);
           if (this._ui.tab === 'activity') {
             if (!wasActivity) {
@@ -9748,7 +9902,9 @@ class GuardianPanel extends HTMLElement {
           await this._flushFields();
           const meta = PAGE_META[this._ui.page];
           const next = meta && meta.parent ? meta.parent : '';
-          if (next !== this._ui.page) { this._enterSeq++; this._clearLampProbe(); this._clearTuneUnlock(); }
+          if (next !== this._ui.page) {
+            this._enterSeq++; this._clearLampProbe(); this._clearTuneUnlock(); this._releaseField();
+          }
           this._ui.page = next;
           this._schedule(true);
           return;
@@ -9809,31 +9965,9 @@ class GuardianPanel extends HTMLElement {
           }
           this._ui.pendingLevel = { slot, value: want };
           this._schedule(true);
-          try {
-            await ACTIONS.setNotifyLevel(hass, slot, want);
-          } catch (err) {
-            if (isAuthRefused(err)) {
-              this._ui.pendingLevel = null;
-              this._ui.sheet = {
-                tone: 'warn',
-                title: 'Those settings belong to someone else.',
-                body: 'Guardian\'s own state is unchanged.',
-              };
-              break;
-            }
-          }
-          await ACTIONS.persistNotifyLevel(hass, slot, want);
-          const ok = await this._awaitState(entityId, want);
+          const r = await this._saveSlot(slot, 'notify_level', want, entityId);
           this._ui.pendingLevel = null;
-          if (!ok) {
-            const liveEnt = this._hass && this._hass.states && this._hass.states[entityId];
-            const live = liveEnt ? String(liveEnt.state) : '(missing)';
-            this._ui.sheet = {
-              tone: 'alarm',
-              title: 'That did not go through',
-              body: `${entityId} · wanted ${want} · live ${live}`,
-            };
-          }
+          if (!r.ok) this._slotSheet(r);
           break;
         }
 
@@ -9853,29 +9987,8 @@ class GuardianPanel extends HTMLElement {
             break;
           }
           const want = notifyMuteCsv(hass, entityId, a.token, !!a.on);
-          try {
-            await ACTIONS.setNotifyCategory(hass, entityId, a.token, !!a.on);
-          } catch (err) {
-            if (isAuthRefused(err)) {
-              this._ui.sheet = {
-                tone: 'warn',
-                title: 'Those settings belong to someone else.',
-                body: 'Guardian\'s own state is unchanged.',
-              };
-              break;
-            }
-          }
-          await ACTIONS.persistNotifyMute(hass, slot, want);
-          const ok = await this._awaitState(entityId, want);
-          if (!ok) {
-            const liveEnt = this._hass && this._hass.states && this._hass.states[entityId];
-            const live = liveEnt ? String(liveEnt.state) : '(missing)';
-            this._ui.sheet = {
-              tone: 'alarm',
-              title: 'That did not go through',
-              body: `${entityId} · wanted ${want === '' ? '(empty)' : want} · live ${live}`,
-            };
-          }
+          const r = await this._saveSlot(slot, 'notify_mute', want, entityId);
+          if (!r.ok) this._slotSheet(r);
           break;
         }
 
@@ -10069,45 +10182,27 @@ class GuardianPanel extends HTMLElement {
         case 'setNumber': await ACTIONS.setNumber(hass, a.id, a.value); break;
         case 'setEntityNumber': await ACTIONS.setEntityNumber(hass, a.id, a.value); break;
         case 'setSelect': await ACTIONS.setSelect(hass, a.id, a.value); break;
-        case 'setSlotPresence':
-          await ACTIONS.slotWrite(hass, a.slot, 'presence', a.value);
+        case 'setSlotPresence': {
+          const r = await this._saveSlot(a.slot, 'presence', a.value, `input_select.rfid_${a.slot}`);
+          if (!r.ok) this._slotSheet(r);
           break;
-        case 'setSlotPolicy':
-          await ACTIONS.slotWrite(hass, a.slot, 'policy', a.value);
+        }
+        case 'setSlotPolicy': {
+          const r = await this._saveSlot(a.slot, 'policy', a.value, `input_select.rfid_${a.slot}_policy`);
+          if (!r.ok) this._slotSheet(r);
           break;
+        }
         case 'setSlotUser': {
           const want = linkedHaUserId(a.value);
-          const entityId = `input_text.rfid_${a.slot}_ha_user_id`;
-          try { await ACTIONS.slotWrite(hass, a.slot, 'ha_user_id', want); }
-          catch (err) { /* old scripts stop on unknown op; persist below */ }
-          await ACTIONS.persistHaUser(hass, a.slot, want);
-          const ok = await this._awaitState(entityId, want);
-          this._ui.slotUserError = ok ? '' : String(a.slot);
-          if (!ok) {
-            const liveEnt = this._hass && this._hass.states && this._hass.states[entityId];
-            const live = liveEnt ? String(liveEnt.state) : '(missing)';
-            this._ui.slotUserWant = want;
-            this._ui.slotUserLive = live;
-            this._ui.sheet = {
-              tone: 'alarm',
-              title: 'That did not go through',
-              body: `${entityId} · wanted ${want === '' ? '(empty)' : want} · live ${live}`,
-            };
-          } else {
-            this._ui.slotUserWant = '';
-            this._ui.slotUserLive = '';
-          }
+          const r = await this._saveSlot(a.slot, 'ha_user_id', want, `input_text.rfid_${a.slot}_ha_user_id`);
+          this._ui.slotUserError = r.ok ? null : { slot: String(a.slot), want, text: slotRefusal(r) };
           break;
         }
         case 'setNotifyTarget': {
           const want = String(a.value);
-          let ok = true;
-          try {
-            await ACTIONS.slotWrite(hass, a.slot, 'notify_target', want);
-          } catch (err) { ok = false; }
-          if (ok) ok = await this._awaitState(a.id, want);
-          this._ui.notifyLinkError = ok ? '' : String(a.slot);
-          if (!ok) this._maybeRefreshNotifyOptions(true);
+          const r = await this._saveSlot(a.slot, 'notify_target', want, `input_select.rfid_${a.slot}_notify_target`);
+          this._ui.notifyLinkError = r.ok ? null : { slot: String(a.slot), want, text: slotRefusal(r) };
+          if (r.reason === 'phone_not_registered') this._maybeRefreshNotifyOptions(true);
           break;
         }
         case 'togglePresence': {
@@ -10137,6 +10232,15 @@ class GuardianPanel extends HTMLElement {
         case 'sampleLamp': await ACTIONS.sampleLamp(hass); break;
         case 'retuneLamp': await ACTIONS.retuneLamp(hass); break;
         case 'occupancyPulse': await ACTIONS.occupancyPulse(hass); break;
+        case 'connectPhone': {
+          this._ui.phoneBusy = a.id;
+          this._schedule(true);
+          const r = await ACTIONS.connectPhone(hass, a.id);
+          this._ui.phoneBusy = '';
+          this._ui.sheet = connectPhoneSheet(r, a.name);
+          this._schedule(true);
+          break;
+        }
         case 'notifyTest': {
           const raw = await ACTIONS.notifyTest(hass, a.slot);
           const payload = (raw && raw.response) || raw || {};
