@@ -20,6 +20,10 @@ CONF_ENROLLMENT = "enrollment"
 CONF_ALLOW_TRANSPORT_KEY = "allow_transport_key"
 CONF_RX_GAIN = "rx_gain"
 CONF_CW_CONDUCTANCE = "cw_conductance"
+CONF_CW_N_CONDUCTANCE = "cw_n_conductance"
+CONF_ATTEMPTS = "attempts"
+CONF_RF_SWEEP = "rf_sweep"
+CONF_PRESENCE_TIMEOUT = "presence_timeout"
 CONF_ON_SCAN = "on_scan"
 CONF_ON_WRITE_BEGIN = "on_write_begin"
 CONF_ON_TAG_REMOVED = "on_tag_removed"
@@ -133,11 +137,29 @@ CONFIG_SCHEMA = (
             ),
             # CWGsPReg, the antenna driver's conductance while the field is
             # unmodulated (0-63, chip reset 32). Stronger field, more current
-            # from the 3.3 V rail. Never written unless set here, and no build
-            # of this reader or stock rc522 has ever changed it. This is the
+            # from the 3.3 V rail. Never written unless set here. This is the
             # lever for a card that never answers WUPA at the cover distance;
             # rx_gain is the lever for one that answers and then fails SELECT.
             cv.Optional(CONF_CW_CONDUCTANCE): cv.int_range(min=0, max=63),
+            # GsNReg CWGsN, the n-driver half of the same thing (0-15, chip
+            # reset 8). Raise both together: the field is limited by the weaker
+            # half. If the PCD resets three times in ten minutes with either
+            # set, the driver returns both to the chip default until reboot.
+            cv.Optional(CONF_CW_N_CONDUCTANCE): cv.int_range(min=0, max=15),
+            # WUPA + SELECT tries per poll, field left on between them. 1 is
+            # the old behaviour. A lost try costs about 7 ms, so 5 of them fit
+            # where one used to sit out a 25 ms timer. More than 1 also turns on
+            # retrying a garbled exchange within the same tap, and makes a
+            # MIFARE Classic card fail repeatedly before it is called foreign.
+            cv.Optional(CONF_ATTEMPTS, default=1): cv.int_range(min=1, max=8),
+            # Walk through other receiver gains and decoder thresholds on the
+            # tries after the first, and start with whichever read a card last.
+            cv.Optional(CONF_RF_SWEEP, default=False): cv.boolean,
+            # How long a card must be silent before it counts as lifted. Twice
+            # this before the same card may be scanned again.
+            cv.Optional(
+                CONF_PRESENCE_TIMEOUT, default="1s"
+            ): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_ON_SCAN): automation.validate_automation(
                 {
                     cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(GuardianScanTrigger),
@@ -174,6 +196,11 @@ async def to_code(config):
     cg.add(var.set_rx_gain(RX_GAINS[config[CONF_RX_GAIN]]))
     if CONF_CW_CONDUCTANCE in config:
         cg.add(var.set_cw_conductance(config[CONF_CW_CONDUCTANCE]))
+    if CONF_CW_N_CONDUCTANCE in config:
+        cg.add(var.set_cw_n_conductance(config[CONF_CW_N_CONDUCTANCE]))
+    cg.add(var.set_attempts(config[CONF_ATTEMPTS]))
+    cg.add(var.set_rf_sweep(config[CONF_RF_SWEEP]))
+    cg.add(var.set_presence_timeout(config[CONF_PRESENCE_TIMEOUT]))
     if CONF_ENROLLMENT in config:
         sens = await cg.get_variable(config[CONF_ENROLLMENT])
         cg.add(var.set_enrollment_sensor(sens))

@@ -209,6 +209,37 @@ globals:
   - id: lever_active_since_open
     type: bool
     initial_value: "false"
+  # WHEN the handle moved while the door stood open, not just whether. In the
+  # first second it says who opened the door; in the last seconds before it shut
+  # it says who closed it. Those are different people as often as not.
+  - id: lever_first_open_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: lever_last_open_ms
+    type: uint32_t
+    initial_value: "0"
+  # The handle had already read "pressed" for more than ten seconds when the
+  # door opened. No hand does that: a bag on the handle, a housing that slipped,
+  # or a rest position learned wrong. Nothing it says about this opening counts.
+  - id: lever_stuck_at_open
+    type: bool
+    initial_value: "false"
+  # Re-learning a lost rest position. See "Rest position lost" in the loop.
+  - id: relearn_start_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: relearn_deg
+    type: float
+    initial_value: "0.0"
+  - id: relearn_gx
+    type: float
+    initial_value: "0.0"
+  - id: relearn_gy
+    type: float
+    initial_value: "0.0"
+  - id: relearn_gz
+    type: float
+    initial_value: "0.0"
   # Swing episode
   - id: last_swing_ms
     type: uint32_t
@@ -258,6 +289,12 @@ globals:
   - id: ev_vib_peak
     type: float
     initial_value: "0.0"
+  - id: ev_lever_first_after_open
+    type: int
+    initial_value: "-1"
+  - id: ev_lever_last_before_close
+    type: int
+    initial_value: "-1"
   - id: ev_close_verdict
     type: std::string
     initial_value: '"unknown"'
@@ -1054,6 +1091,8 @@ binary_sensor:
           // reed opens the leaf is already rotating, and the raw angle carries
           // several degrees of swing-induced error at that moment.
           const bool lever_held = id(handle_depressed).state;
+          const bool lever_stuck = lever_held && id(lever_onset_ms) != 0 &&
+                                   (uint32_t)(now - id(lever_onset_ms)) > 10000;
           const bool lever_recent = id(lever_onset_ms) != 0 &&
                                     (uint32_t)(now - id(lever_last_active_ms)) <= lookback;
           // The door leaf really rotated, as opposed to the reed simply
@@ -1072,7 +1111,12 @@ binary_sensor:
                                         ? -1
                                         : (int)(uint32_t)(now - id(lever_onset_ms));
 
-          if (lever_held || lever_recent) {
+          if (lever_stuck) {
+            // Neither "inside" nor "outside" can be claimed when the handle
+            // cannot be read: "outside" rests on it NOT having moved.
+            id(ev_verdict) = "unknown";
+            id(ev_conf) = 0;
+          } else if (lever_held || lever_recent) {
             // Only the inside lever can retract this latch, so a real lever
             // rotation is proof of an opening from inside.
             id(ev_verdict) = "inside";
@@ -1096,6 +1140,9 @@ binary_sensor:
           id(door_open_ms) = now;
           id(open_max_angle) = fabsf(id(swing_angle));
           id(lever_active_since_open) = false;
+          id(lever_first_open_ms) = 0;
+          id(lever_last_open_ms) = 0;
+          id(lever_stuck_at_open) = lever_stuck;
           id(ui_last_activity_ms) = now;
 
           // ---- OFFLINE SIREN TRIGGER. UNBUILT AND UNHEARD. -------------------
@@ -1167,6 +1214,12 @@ binary_sensor:
           id(last_dwell_ms) = id(door_open_ms) == 0
                                 ? 0
                                 : (uint32_t)(now - id(door_open_ms));
+          // -1 for "the handle did not move while the door was open".
+          const bool lever_seen = id(lever_first_open_ms) != 0 && id(door_open_ms) != 0;
+          id(ev_lever_first_after_open) =
+              lever_seen ? (int)(uint32_t)(id(lever_first_open_ms) - id(door_open_ms)) : -1;
+          id(ev_lever_last_before_close) =
+              lever_seen ? (int)(uint32_t)(now - id(lever_last_open_ms)) : -1;
 
           // The door is shut again, so the silence that applied to THIS opening
           // has done its job. Clearing it here is what makes the latch
@@ -1198,6 +1251,8 @@ binary_sensor:
             closed_verdict: !lambda "return id(ev_close_verdict);"
             confidence: !lambda "return to_string(id(ev_close_conf));"
             max_open_angle_deg: !lambda "return str_sprintf(\"%.1f\", id(open_max_angle));"
+            lever_first_after_open_ms: !lambda "return to_string(id(ev_lever_first_after_open));"
+            lever_last_before_close_ms: !lambda "return to_string(id(ev_lever_last_before_close));"
             close_swing_peak_dps: !lambda "return str_sprintf(\"%.1f\", id(swing_peak_dps));"
       - delay: 2s
       # Note what is deliberately NOT reset here: the gravity rest reference.
@@ -1440,6 +1495,51 @@ interval:
             id(bias_gz) += alpha_rest * (rgz - id(bias_gz));
           }
 
+          // ---- Rest position lost ----
+          // The slow adaptation above only runs within 3 deg of the position it
+          // already believes in, and within 3 deg/s of the gyro zero it already
+          // believes in. Outside either it stops, and nothing ever started it
+          // again: a housing that slipped a few degrees left the handle reading
+          // "pressed" until somebody pressed Calibrate, and a gyro whose zero
+          // drifted with the weather stopped tracking for good.
+          //
+          // So: door shut, and for a full minute not one sample that differs
+          // from the last by more than sensor noise, and no creep. That is a
+          // handle at rest, wherever it is resting. Judged on differences rather
+          // than on the learned zero, because the learned zero is what is in
+          // doubt. A hand cannot hold a handle that still for that long.
+          {
+            const bool steady = !door_open && !at_rest && da < 0.5f && dw < 2.0f &&
+                                fabsf(a_norm - 9.81f) < 1.0f;
+            if (!steady || (id(relearn_start_ms) != 0 &&
+                            fabsf(id(lever_deg) - id(relearn_deg)) > 1.5f)) {
+              id(relearn_start_ms) = 0;
+            } else if (id(relearn_start_ms) == 0) {
+              id(relearn_start_ms) = now == 0 ? 1 : now;
+              id(relearn_deg) = id(lever_deg);
+              id(relearn_gx) = rgx; id(relearn_gy) = rgy; id(relearn_gz) = rgz;
+            } else {
+              constexpr float k = 0.02f;
+              id(relearn_gx) += k * (rgx - id(relearn_gx));
+              id(relearn_gy) += k * (rgy - id(relearn_gy));
+              id(relearn_gz) += k * (rgz - id(relearn_gz));
+              if ((uint32_t)(now - id(relearn_start_ms)) >= 60000) {
+                ESP_LOGW("guardian", "Handle rest position re-learned: it had read %.1f deg for a minute "
+                                     "with the door shut and nothing moving.", id(lever_deg));
+                id(g_rest_x) = id(g_now_x); id(g_rest_y) = id(g_now_y); id(g_rest_z) = id(g_now_z);
+                id(bias_gx) = id(relearn_gx); id(bias_gy) = id(relearn_gy); id(bias_gz) = id(relearn_gz);
+                id(relearn_start_ms) = 0;
+                id(lever_deg) = 0.0f;
+                id(lever_press_start_ms) = 0;
+                id(lever_onset_ms) = 0;
+                id(lever_peak_deg) = 0.0f;
+                if (id(handle_depressed).state) {
+                  id(handle_depressed).publish_state(false);
+                }
+              }
+            }
+          }
+
           // ---- Lever press state machine ----
           // A press must exceed the threshold AND hold for 100 ms AND be seen
           // while the leaf is not rotating.
@@ -1473,8 +1573,12 @@ interval:
               if (id(lever_deg) > id(lever_peak_deg)) {
                 id(lever_peak_deg) = id(lever_deg);
               }
-              if (door_open) {
+              if (door_open && !id(lever_stuck_at_open)) {
                 id(lever_active_since_open) = true;
+                if (id(lever_first_open_ms) == 0) {
+                  id(lever_first_open_ms) = now;
+                }
+                id(lever_last_open_ms) = now;
               }
               if (!id(handle_depressed).state) {
                 id(handle_depressed).publish_state(true);
@@ -1485,6 +1589,8 @@ interval:
             if (id(handle_depressed).state && id(lever_last_active_ms) != 0 &&
                 (uint32_t)(now - id(lever_last_active_ms)) > 400) {
               id(handle_depressed).publish_state(false);
+              // Let go of. Whatever moves it from here on is a hand again.
+              id(lever_stuck_at_open) = false;
             }
           }
           // Retire a finished press once it is older than the lookback window,

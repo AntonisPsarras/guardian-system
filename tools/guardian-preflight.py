@@ -16,8 +16,9 @@ not name its cause. INSTALL.md's own §9 exists because of this. Every check
 below is one of those silent failures made loud, at the only moment it is cheap
 to fix.
 
-It is deliberately dependency-light: PyYAML if available (and it degrades to a
-textual check if not), nothing else. It makes no network call, reads no
+It is deliberately dependency-light: PyYAML and nothing else. Without PyYAML it
+says so and stops, because most of what follows reads the YAML and a run that
+skipped it would look like a pass. It makes no network call, reads no
 credential value, and writes nothing. Safe to run at any time, on the dev box or
 on the Home Assistant host.
 """
@@ -145,13 +146,6 @@ YAML_FILES = [
 
 
 def check_yaml(repo, rep):
-    if yaml is None:
-        rep.warn(
-            "PyYAML not installed",
-            "YAML syntax could not be checked.",
-            "pip install pyyaml, then re-run. Everything else still ran.",
-        )
-        return {}
     loader = _ha_loader()
     loaded = {}
     for rel in YAML_FILES:
@@ -2315,16 +2309,23 @@ def check_notify_level_contract(repo, rep):
         return
     offered = re.findall(r"value:\s*'([^']+)'", m.group(1))
 
-    # Every notify-level helper must declare every option the panel offers.
-    ptxt = read(pkg)
-    racks = re.findall(
-        r"^  (rfid_\d+_notify_level):\s*$(.*?)(?=^  \w|\Z)", ptxt, re.S | re.M)
+    # Every notify-level helper must declare every option the panel offers, AS
+    # HOME ASSISTANT READS IT. This used to compare the source text, where a bare
+    # `- Off` looks right. YAML reads it as the boolean false, so the helper held
+    # the choice "False", nobody could be set to Off, and this check passed.
+    helpers = (yaml.load(read(pkg), Loader=_ha_loader()) or {}).get("input_select") or {}
+    racks = [(name, (body or {}).get("options") or [])
+             for name, body in helpers.items()
+             if re.match(r"rfid_\d+_notify_level$", str(name))]
     if not racks:
         problems.append("no rfid_N_notify_level helpers found in "
                         "packages/guardian_rfid.yaml")
-    for name, body in racks:
-        declared = re.findall(r"^\s+- (.+)$", body, re.M)
-        declared = [d.strip() for d in declared]
+    for name, declared in racks:
+        for opt in declared:
+            if not isinstance(opt, str):
+                problems.append(
+                    "%s has a choice written without quotes that YAML reads as %r, "
+                    "not as text" % (name, opt))
         for opt in offered:
             if opt not in declared:
                 problems.append(
@@ -2398,74 +2399,64 @@ def _declared_initials(repo):
     return out
 
 
-def check_slot_ha_user_persist(repo, rep):
-    """Picking a Home Assistant account on a key must actually persist.
+def _slot_write_problems(repo):
+    """What is wrong with the one door to a key's settings, both sides of it.
 
-    THE BUG THIS IS WRITTEN FOR. The panel picker called
-    script.guardian_slot_write, callService resolved, and five seconds later a
-    sheet said the account was not saved on this key. States showed
-    input_text.rfid_1_ha_user_id still unknown. Notification-level tabs on the
-    same script worked because they write option: into a helper that already
-    had a real state.
+    THE BUG THIS IS WRITTEN FOR, twice. In 2.3x the panel called
+    script.guardian_slot_write, callService resolved, and the helper was still
+    unchanged. The answer then was a second write: the panel followed the script
+    with a direct input_text.set_value on the same helper, and this check
+    REQUIRED that. So when 2.32.0 broke the script for every slot, the settings
+    that had the second write kept working, the ones that did not failed, and
+    the phone picker blamed the phone. It also carried out writes the script had
+    just refused on permission grounds.
 
-    Three halves have to stay true together: the YAML helper has no initial:
-    (that would unlink everyone on restart), the script takes a payload field
-    so it cannot collide with input_text.set_value's value, and the ha_user_id
-    branch stops with error: true when the helper does not match. The panel
-    must send payload.
+    So the rule is now the opposite: the script answers, the panel believes it,
+    and nothing writes behind its back.
     """
-    panel = os.path.join(repo, "www", "guardian-ui", "guardian-panel.js")
-    scripts = os.path.join(repo, "scripts.yaml")
-    pkg = os.path.join(repo, "packages", "guardian_rfid.yaml")
-    if not (os.path.isfile(panel) and os.path.isfile(scripts) and os.path.isfile(pkg)):
-        return
     problems = []
-
-    initials = _declared_initials(repo)
-    pkg_text = read(pkg)
-    for i in range(1, 10):
-        name = "rfid_%d_ha_user_id" % i
-        if not re.search(r"^  %s:" % name, pkg_text, re.M):
-            problems.append("%s is missing from packages/guardian_rfid.yaml" % name)
-            continue
-        eid = "input_text.%s" % name
-        if eid in initials:
-            problems.append(
-                "%s declares initial: %r — a restart would unlink the key"
-                % (eid, initials[eid][0]))
-
-    stext = read(scripts)
+    with_ha = read(os.path.join(repo, "scripts.yaml"))
     sm = re.search(
         r"^guardian_slot_write:\n(.*?)(?=^[a-zA-Z_][a-zA-Z0-9_]*:|\Z)",
-        stext, re.M | re.S)
+        with_ha, re.M | re.S)
     if not sm:
-        problems.append("script.guardian_slot_write is missing")
-    else:
-        block = sm.group(1)
-        if not re.search(r"^    payload:", block, re.M):
+        return ["script.guardian_slot_write is missing"]
+    block = re.sub(r"^\s*#.*$", "", sm.group(1), flags=re.M)
+    if not re.search(r"^    payload:", block, re.M):
+        problems.append(
+            "guardian_slot_write has no payload field - a field named "
+            "value collides with input_text.set_value")
+    if re.search(r"^    value:", block, re.M):
+        problems.append(
+            "guardian_slot_write still declares a value field, which "
+            "collides with input_text.set_value")
+    # Every script whose verdict the panel shows, not only the first one.
+    for name in ("guardian_slot_write", "guardian_connect_phones"):
+        found = re.search(r"^%s:\n(.*?)(?=^[a-zA-Z_][a-zA-Z0-9_]*:|\Z)" % name,
+                          with_ha, re.M | re.S)
+        if not found:
+            problems.append("script.%s is missing" % name)
+            continue
+        body = re.sub(r"^\s*#.*$", "", found.group(1), flags=re.M)
+        if re.search(r"(?<!\w)error: true", body):
             problems.append(
-                "guardian_slot_write has no payload field — a field named "
-                "value collides with input_text.set_value")
-        if re.search(r"^    value:", block, re.M):
-            problems.append(
-                "guardian_slot_write still declares a value field, which "
-                "collides with input_text.set_value")
-        bm = re.search(
-            r"which_op == 'ha_user_id'(.*?)(?:which_op == '|default:)",
-            block, re.S)
-        if not bm:
-            problems.append("guardian_slot_write has no ha_user_id branch")
-        else:
-            branch = bm.group(1)
-            if "error: true" not in branch:
+                "%s refuses with error: true, which nobody hears: "
+                "Home Assistant swallows it for a script called as a service and "
+                "the panel is told it worked" % name)
+        stops = re.findall(r"^( *)- stop: ([^\n]*)\n( *response_variable: outcome)?",
+                           body, re.M)
+        for _, why, answer in stops:
+            if not answer:
                 problems.append(
-                    "ha_user_id branch does not stop with error: true when "
-                    "the helper does not match")
-            if "unknown" not in branch:
-                problems.append(
-                    "ha_user_id branch does not treat unknown as empty")
+                    "%s stops at %r without answering, so the "
+                    "panel cannot say why nothing happened" % (name, why.strip()))
+    last = block.rfind("- variables:")
+    if not stops or "states(field)" not in block[last:]:
+        problems.append(
+            "guardian_slot_write does not read the helper back before it "
+            "answers, so ok would only mean the call returned")
 
-    ptext = read(panel)
+    ptext = read(os.path.join(repo, "www", "guardian-ui", "guardian-panel.js"))
     dm = re.search(r"function slotWriteData\([\s\S]*?\n\}", ptext)
     if not dm:
         problems.append("slotWriteData is missing from the panel")
@@ -2477,40 +2468,60 @@ def check_slot_ha_user_persist(repo, rep):
             problems.append(
                 "slotWriteData still sends value, which collides with "
                 "input_text.set_value")
-    if "persistHaUser:" not in ptext:
+    am = re.search(r"async function askSlotWrite\([\s\S]*?\n\}", ptext)
+    if not am or "return_response: true" not in am.group(0):
         problems.append(
-            "the panel has no persistHaUser — the script write alone left "
-            "rfid_N_ha_user_id unknown")
-    if not re.search(r"ACTIONS\.persistHaUser\(", ptext):
-        problems.append("setSlotUser never calls persistHaUser")
+            "askSlotWrite does not ask for the script's answer "
+            "(return_response: true)")
+    # A direct write to a key's helper, whatever the function around it is called.
+    for m in re.finditer(r"callService\(\s*'input_(?:text|select)'[^;]*;", ptext):
+        if re.search(r"rfid_\$\{", m.group(0)):
+            problems.append(
+                "panel line %d writes a key's helper directly, behind "
+                "guardian_slot_write's permission check"
+                % (ptext.count("\n", 0, m.start()) + 1))
+    return problems
+
+
+def check_slot_ha_user_persist(repo, rep):
+    """Every setting on a key goes through one script that answers."""
+    pkg = os.path.join(repo, "packages", "guardian_rfid.yaml")
+    needed = (pkg, os.path.join(repo, "scripts.yaml"),
+              os.path.join(repo, "www", "guardian-ui", "guardian-panel.js"))
+    if not all(os.path.isfile(p) for p in needed):
+        return
+    problems = []
+    initials = _declared_initials(repo)
+    pkg_text = read(pkg)
+    for i in range(1, 10):
+        name = "rfid_%d_ha_user_id" % i
+        if not re.search(r"^  %s:" % name, pkg_text, re.M):
+            problems.append("%s is missing from packages/guardian_rfid.yaml" % name)
+            continue
+        eid = "input_text.%s" % name
+        if eid in initials:
+            problems.append(
+                "%s declares initial: %r - a restart would unlink the key"
+                % (eid, initials[eid][0]))
+    problems += _slot_write_problems(repo)
 
     if problems:
         rep.fail(
-            "RFID Home Assistant account linking cannot persist",
-            "\n        ".join(problems),
-            "script.guardian_slot_write must take payload, seed unknown to "
-            "empty, and stop with error: true when the helper does not match. "
-            "rfid_N_ha_user_id must not declare initial:. The panel must send "
-            "payload.",
+            "a key's settings cannot be saved, or can be saved without permission",
+            "\n          ".join(problems),
+            "script.guardian_slot_write must take payload, answer every path "
+            "with response_variable: outcome, and read the helper back. The "
+            "panel must ask for that answer and must not write rfid_N helpers "
+            "itself. rfid_N_ha_user_id must not declare initial:.",
         )
     else:
         rep.ok(
-            "RFID HA account helpers have no initial:, guardian_slot_write "
-            "takes payload and fail-closes ha_user_id, panel sends payload")
+            "every key setting goes through guardian_slot_write, which answers "
+            "with what it saved, and the panel never writes around it")
 
 
 def check_notify_pref_persist(repo, rep):
-    """Own-account notify level/mute must persist; other-account must lock.
-
-    THE BUG THIS IS WRITTEN FOR. Tapping Important moved the tab, callService
-    resolved, and five seconds later a sheet said the level was not saved on
-    this key. The panel sent {slot, op, payload} and verified
-    input_select.rfid_N_notify_level; a live scripts.yaml that still bound
-    raw from value wrote nothing, _awaitState timed out, and there was no
-    persistNotifyLevel equivalent of persistHaUser. House admins still saw
-    tappable tabs on someone else's Notifications screen because canEditSlot
-    is true for every is_admin login.
-    """
+    """Own-account notify level/mute must persist; other-account must lock."""
     panel = os.path.join(repo, "www", "guardian-ui", "guardian-panel.js")
     scripts = os.path.join(repo, "scripts.yaml")
     pkg = os.path.join(repo, "packages", "guardian_rfid.yaml")
@@ -2528,63 +2539,27 @@ def check_notify_pref_persist(repo, rep):
         eid = "input_select.%s" % name
         if eid in initials:
             problems.append(
-                "%s declares initial: %r — a restart would wipe a chosen level"
+                "%s declares initial: %r - a restart would wipe a chosen level"
                 % (eid, initials[eid][0]))
 
-    stext = read(scripts)
     sm = re.search(
         r"^guardian_slot_write:\n(.*?)(?=^[a-zA-Z_][a-zA-Z0-9_]*:|\Z)",
-        stext, re.M | re.S)
-    if not sm:
-        problems.append("script.guardian_slot_write is missing")
-    else:
-        block = sm.group(1)
-        if not re.search(r"^    payload:", block, re.M):
-            problems.append(
-                "guardian_slot_write has no payload field — a field named "
-                "value collides with input_text.set_value")
-        if re.search(r"^    value:", block, re.M):
-            problems.append(
-                "guardian_slot_write still declares a value field, which "
-                "collides with input_text.set_value")
-        if "notify_pref" not in block:
-            problems.append(
-                "guardian_slot_write does not split notify prefs from other "
-                "personal ops — house admins would still write someone else's "
-                "notify_level")
-        bm = re.search(
-            r"which_op == 'notify_level'(.*?)(?:which_op == '|default:)",
-            block, re.S)
-        if not bm:
-            problems.append("guardian_slot_write has no notify_level branch")
-        elif "continue_on_error" in bm.group(1):
-            problems.append(
-                "notify_level branch has continue_on_error on the real write")
+        read(scripts), re.M | re.S)
+    if sm and "notify_pref" not in sm.group(1):
+        problems.append(
+            "guardian_slot_write does not split notify prefs from other "
+            "personal ops - house admins would still write someone else's "
+            "notify_level")
 
     ptext = read(panel)
-    dm = re.search(r"function slotWriteData\([\s\S]*?\n\}", ptext)
-    if not dm:
-        problems.append("slotWriteData is missing from the panel")
-    else:
-        ret = dm.group(0)
-        if not re.search(r"(?:,\s*payload\s*[,}]|\bpayload:)", ret):
-            problems.append("slotWriteData does not send payload")
-        if re.search(r"return \{[^}]*\bvalue:", ret):
-            problems.append(
-                "slotWriteData still sends value, which collides with "
-                "input_text.set_value")
-    if "persistNotifyLevel:" not in ptext:
-        problems.append(
-            "the panel has no persistNotifyLevel — the script write alone "
-            "left rfid_N_notify_level unchanged")
-    if not re.search(r"ACTIONS\.persistNotifyLevel\(", ptext):
-        problems.append("setNotifyLevel never calls persistNotifyLevel")
-    if "persistNotifyMute:" not in ptext:
-        problems.append(
-            "the panel has no persistNotifyMute — category switches would "
-            "look saved without writing input_text.rfid_N_notify_mute")
-    if not re.search(r"ACTIONS\.persistNotifyMute\(", ptext):
-        problems.append("setNotifyCategory never calls persistNotifyMute")
+    for case, op in (("setNotifyLevel", "notify_level"), ("setNotifyCategory", "notify_mute")):
+        cm = re.search(r"case '%s': \{(.*?)\n        \}" % case, ptext, re.S)
+        if not cm:
+            problems.append("the panel has no %s action" % case)
+        elif "_saveSlot(slot, '%s'" % op not in cm.group(1):
+            problems.append("%s does not save through guardian_slot_write" % case)
+        elif "_slotSheet(r)" not in cm.group(1):
+            problems.append("%s does not tell the person when the save was refused" % case)
     if "function canEditNotifyPrefs" not in ptext:
         problems.append("canEditNotifyPrefs is missing from the panel")
     vm = re.search(
@@ -2593,23 +2568,447 @@ def check_notify_pref_persist(repo, rep):
         problems.append("viewPersonAlerts is missing from the panel")
     elif "canEditNotifyPrefs" not in vm.group(0):
         problems.append(
-            "viewPersonAlerts does not gate on canEditNotifyPrefs — house "
+            "viewPersonAlerts does not gate on canEditNotifyPrefs - house "
             "admins would still get tappable Everything/Important tabs on "
             "someone else's key")
 
     if problems:
         rep.fail(
             "per-person notification prefs cannot persist or are not locked",
-            "\n        ".join(problems),
-            "The panel must persist notify_level / notify_mute on the exact "
-            "helper ids after guardian_slot_write, send payload not value, "
-            "and lock the Notifications editor with canEditNotifyPrefs. "
+            "\n          ".join(problems),
+            "setNotifyLevel and setNotifyCategory must save through "
+            "guardian_slot_write and show its refusal, and the Notifications "
+            "editor must be locked with canEditNotifyPrefs. "
             "rfid_N_notify_level must not declare initial:.",
         )
     else:
         rep.ok(
-            "notify prefs persist on the exact helpers, have no initial:, "
+            "notify prefs save through guardian_slot_write, have no initial:, "
             "and personAlerts is locked with canEditNotifyPrefs")
+
+
+# --------------------------------------------------------------------------
+# A slot number is not the text a slot list holds.
+#
+# Home Assistant re-parses what a template renders into a native type, so a
+# script field or variable holding '1' is the integer 1 by the time the next
+# template reads it, while every element of "1,2,3".split(',') is text. A bare
+# `which not in (...)` is therefore true for EVERY slot. guardian_slot_write
+# shipped exactly that in 2.32.0: it refused every write as "Invalid slot", and
+# the panel reported it as "the phone may have gone offline".
+#
+# A name set with {% set %} inside the same template is still text and is fine.
+# --------------------------------------------------------------------------
+def _native_names(node, out):
+    """Names a caller's or variables: block's rendered value reaches a template by."""
+    if isinstance(node, dict):
+        for key, val in node.items():
+            if key in ("variables", "fields") and isinstance(val, dict):
+                for name, expr in val.items():
+                    out[str(name)] = expr if isinstance(expr, str) else ""
+            _native_names(val, out)
+    elif isinstance(node, list):
+        for item in node:
+            _native_names(item, out)
+
+
+def _templates(node):
+    if isinstance(node, dict):
+        for val in node.values():
+            for text in _templates(val):
+                yield text
+    elif isinstance(node, list):
+        for item in node:
+            for text in _templates(item):
+                yield text
+    elif isinstance(node, str) and ("{{" in node or "{%" in node):
+        yield node
+
+
+def _balanced(text):
+    """The parenthesised group text starts with."""
+    depth = 0
+    for i, ch in enumerate(text):
+        depth += ch == "("
+        depth -= ch == ")"
+        if depth == 0:
+            return text[:i + 1]
+    return text
+
+
+def _text_list(expr, template, native):
+    """Is expr a list whose elements are text that looks like a number?
+
+    Phone names and alert categories are split from text too, and can never be
+    mistaken for a number, so only the slot and program racks count.
+    """
+    racks = re.compile(r"guardian_(?:rfid_slots|rfid_free_slots|ss_programs)")
+    expr = expr.lstrip()
+    if expr.startswith("["):
+        return bool(re.search(r"['\"]\d+['\"]", expr[:expr.find("]") + 1]))
+    if expr.startswith("("):
+        return bool(racks.search(_balanced(expr)))
+    word = re.match(r"\w+", expr)
+    if not word:
+        return False
+    local = re.search(r"\{%-?\s*set\s+" + word.group(0) + r"\s*=(.*?)%\}", template, re.S)
+    source = local.group(1) if local else native.get(word.group(0), "")
+    return bool(racks.search(source))
+
+
+def _native_text_mismatches(body):
+    native = {}
+    _native_names(body, native)
+    found = []
+    for template in _templates(body):
+        local = set(re.findall(r"\{%-?\s*(?:set|for)\s+(\w+)", template))
+        for name in native:
+            if name in local:
+                continue
+            word = r"(?<![\w.'\"~|])\b" + re.escape(name) + r"\b"
+            for m in re.finditer(word + r"\s+(?:not\s+)?in\s+", template):
+                if re.search(r"\bfor\s*$", template[:m.start()]):
+                    continue
+                if _text_list(template[m.end():], template, native):
+                    found.append(m.group(0).strip())
+            for m in re.finditer(r"'(?:eq|ne)',\s*" + re.escape(name) + r"\s*\)", template):
+                if re.search(r"guardian_(?:rfid_slots|ss_programs)", template):
+                    found.append(m.group(0))
+            for m in re.finditer(word + r"\s*[!=]=\s*['\"]\d+['\"]", template):
+                found.append(m.group(0))
+    return found
+
+
+def check_native_type_comparisons(repo, loaded, rep):
+    problems = []
+    for rel in ("scripts.yaml", "automations.yaml"):
+        data = loaded.get(rel) or {}
+        items = data.items() if isinstance(data, dict) else (
+            (a.get("alias", "?"), a) for a in data if isinstance(a, dict))
+        for name, body in items:
+            for expr in _native_text_mismatches(body):
+                problems.append("%s: %s compares %r" % (rel, name, expr))
+    if problems:
+        rep.fail(
+            "a number is compared with text, so the comparison never matches",
+            "\n          ".join(problems),
+            "Home Assistant turns a rendered '1' into the integer 1; the slot "
+            "list holds text. Write (name | string | trim) in the comparison, "
+            "as guardian_notify_person does.",
+        )
+    else:
+        rep.ok("no field or variable is compared with a slot list as a bare number")
+
+
+# --------------------------------------------------------------------------
+# Both readers of a door opening weigh the same evidence.
+#
+# "Door Open Direction" decides presence and "Elevated Opening Supervisor"
+# decides the siren. Each carries its own copy of the block that turns the
+# portal's event into evidence, because anything that shared it - a script call,
+# a custom template file - would put a step that can fail in front of the siren.
+# Before the fiftieth pass the two copies had already drifted.
+# --------------------------------------------------------------------------
+EVIDENCE_MARK = re.compile(
+    r"^ *# --- SHARED DOOR EVIDENCE: begin[^\n]*\n(.*?)^ *# --- SHARED DOOR EVIDENCE: end",
+    re.S | re.M)
+
+
+def check_shared_door_evidence(repo, rep):
+    path = os.path.join(repo, "automations.yaml")
+    if not os.path.isfile(path):
+        return
+    text = read(path)
+    blocks = EVIDENCE_MARK.findall(text)
+    owners = ("Guardian: Door Open Direction", "Guardian: Elevated Opening Supervisor")
+    problems = []
+    for owner in owners:
+        m = re.search(r"^  alias: '%s'\n(.*?)(?=^- id:|\Z)" % re.escape(owner), text, re.S | re.M)
+        if not m or not EVIDENCE_MARK.search(m.group(1)):
+            problems.append("%r does not carry the SHARED DOOR EVIDENCE block" % owner)
+    if len(blocks) == 2 and blocks[0] != blocks[1]:
+        a, b = blocks[0].splitlines(), blocks[1].splitlines()
+        at = next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
+        problems.append(
+            "the two copies differ from line %d of the block on: %r / %r" % (
+                at + 1, (a[at:at + 1] or [""])[0].strip(), (b[at:at + 1] or [""])[0].strip()))
+    if problems:
+        rep.fail(
+            "automations.yaml: the two readers of a door opening disagree",
+            "\n          ".join(problems),
+            "Presence and the siren would judge the same opening differently. "
+            "Edit one copy of the block, then paste it over the other.",
+        )
+    else:
+        rep.ok("Door Open Direction and Elevated Opening Supervisor share one evidence block")
+
+
+# --------------------------------------------------------------------------
+# A scan that carries no result is not a scan.
+#
+# result says whether the reader verified the card. When it was empty,
+# process_rfid_scan skipped the replay window - written for firmware from before
+# the authenticator - so an event with a known card_id, no result and any
+# counter was GRANTED, and moved the stored counter wherever the event said,
+# which locks the real key out.
+# --------------------------------------------------------------------------
+def check_empty_scan_result_refused(repo, loaded, rep):
+    script = (loaded.get("scripts.yaml") or {}).get("process_rfid_scan")
+    if not isinstance(script, dict):
+        rep.fail("scripts.yaml", "process_rfid_scan is missing.",
+                 "Restore it. Nothing else reads a card.")
+        return
+    problems = []
+    names = {}
+    _native_names(script, names)
+    verdict = names.get("verdict", "")
+    if "NO_RESULT" not in verdict:
+        problems.append("the verdict has no NO_RESULT outcome")
+    else:
+        granted = verdict.find("GRANTED")
+        if granted != -1 and verdict.find("NO_RESULT") > granted:
+            problems.append("GRANTED is decided before an empty result is refused")
+        if "STOLEN" in verdict and verdict.find("NO_RESULT") < verdict.find("STOLEN"):
+            problems.append(
+                "an empty result is refused before a stolen key is recognised, "
+                "so a stolen key could be presented without the siren")
+
+    def writes(node, guards):
+        """Every counter write, with the conditions that lead to it."""
+        if isinstance(node, list):
+            seen = list(guards)
+            for item in node:
+                if isinstance(item, dict) and "condition" in item:
+                    seen.append(json.dumps(item))
+                writes(item, seen)
+        elif isinstance(node, dict):
+            target = json.dumps(node.get("target") or {})
+            # matched_slot: the key that was presented. Enrolment writes the
+            # counter of target_slot, and only a reader's own "enrolled" gets there.
+            if (node.get("action") == "input_number.set_value"
+                    and "_counter" in target and "matched_slot" in target):
+                if not any("scan_result" in g for g in guards):
+                    problems.append("a stored counter is written without testing scan_result")
+            here = list(guards)
+            for key in ("if", "conditions"):
+                if key in node:
+                    here.append(json.dumps(node[key]))
+            for key, val in node.items():
+                if isinstance(val, (list, dict)) and key not in ("if", "conditions", "variables"):
+                    writes(val, here)
+
+    writes(script.get("sequence"), [])
+    if problems:
+        rep.fail(
+            "scripts.yaml: process_rfid_scan accepts a scan with no result",
+            "\n          ".join(problems),
+            "An event with no result has not been checked by any reader. It must "
+            "never open a passage or move a counter.",
+        )
+    else:
+        rep.ok("a scan with no result opens nothing and moves no counter")
+
+
+# --------------------------------------------------------------------------
+# Nothing in the scan script waits for the internet.
+#
+# guardian_notify_person sends a plain message itself and waits for the push
+# service to take it. Called with "action:", a copied key's screen - and, while
+# a challenge is running, its major alarm - stood behind that wait, and
+# process_rfid_scan holds a queue of ten, so slow pushes also dropped scans.
+# --------------------------------------------------------------------------
+def check_scan_never_waits(repo, loaded, rep):
+    script = (loaded.get("scripts.yaml") or {}).get("process_rfid_scan")
+    if not isinstance(script, dict):
+        return                          # reported by the check above
+
+    def calls(node):
+        if isinstance(node, dict):
+            if str(node.get("action", "")).startswith("script.guardian_notify_"):
+                yield node["action"]
+            for val in node.values():
+                for found in calls(val):
+                    yield found
+        elif isinstance(node, list):
+            for item in node:
+                for found in calls(item):
+                    yield found
+
+    waits = sorted(set(calls(script.get("sequence"))))
+    if waits:
+        rep.fail(
+            "scripts.yaml: process_rfid_scan waits for a push to be delivered",
+            "It calls %s with action:, which returns only when the push service "
+            "has answered." % ", ".join(waits),
+            "Fire it with script.turn_on and pass the fields as data: variables:.",
+        )
+    else:
+        rep.ok("process_rfid_scan never waits for a push")
+
+
+# --------------------------------------------------------------------------
+# A sound pressed after a wait asks again whether it is still wanted.
+#
+# The elevated challenge tone tested its flag, waited five seconds and pressed.
+# Somebody who had just been let in heard "authenticate now" after the welcome,
+# and an alarm began with the tone over the siren.
+# --------------------------------------------------------------------------
+def check_delayed_sounds_recheck(repo, loaded, rep):
+    waits = ("delay", "wait_template", "wait_for_trigger")
+    problems = []
+
+    def names(node):
+        return set(re.findall(r"\b(?:input_\w+|binary_sensor|timer)\.\w+", json.dumps(node)))
+
+    def press(step):
+        return (step.get("action") == "button.press"
+                and "_play_" in json.dumps(step.get("target") or {}))
+
+    def walk(seq, asked, stale, where):
+        """`stale`: a wait has passed since the loop's own condition was read."""
+        for step in seq if isinstance(seq, list) else [seq]:
+            if not isinstance(step, dict):
+                continue
+            if any(k in step for k in waits):
+                stale = True
+            elif "condition" in step:
+                stale = stale and not (names(step) & asked)
+            elif press(step):
+                if stale:
+                    problems.append(where)
+            elif "if" in step:
+                walk(step.get("then") or [], asked,
+                     stale and not (names(step["if"]) & asked), where)
+                walk(step.get("else") or [], asked, stale, where)
+            elif "choose" in step:
+                for branch in step["choose"] if isinstance(step["choose"], list) else []:
+                    walk(branch.get("sequence") or [], asked,
+                         stale and not (names(branch.get("conditions")) & asked), where)
+                walk(step.get("default") or [], asked, stale, where)
+
+    def find(node, where):
+        if isinstance(node, dict):
+            loop = node.get("repeat")
+            if isinstance(loop, dict) and "while" in loop:
+                walk(loop.get("sequence") or [], names(loop["while"]), False, where)
+            for val in node.values():
+                find(val, where)
+        elif isinstance(node, list):
+            for item in node:
+                find(item, where)
+
+    for auto in loaded.get("automations.yaml") or []:
+        if isinstance(auto, dict):
+            find(auto, "automations.yaml: %s" % auto.get("alias", "?"))
+    for name, script in (loaded.get("scripts.yaml") or {}).items():
+        find(script, "scripts.yaml: %s" % name)
+    if problems:
+        rep.fail(
+            "a sound can play after the reason for it has gone",
+            "\n          ".join(sorted(set(problems))),
+            "The loop tests its condition, waits, and presses without testing "
+            "again. End the wait on the condition and put the press behind it.",
+        )
+    else:
+        rep.ok("no looped sound is pressed on a condition read before a wait")
+
+
+# --------------------------------------------------------------------------
+# The clocks of elevated mode do not trip over each other.
+#
+# Four faults that each ended in a wrong siren, or in none. All were visible only
+# by replaying a whole evening, because every automation was right on its own.
+# --------------------------------------------------------------------------
+def check_elevated_clocks(repo, loaded, rep):
+    autos = {a.get("alias"): a for a in (loaded.get("automations.yaml") or [])
+             if isinstance(a, dict)}
+    challenge_off = {"condition": "state", "state": "off",
+                     "entity_id": "input_boolean.guardian_entry_challenge"}
+    problems = []
+
+    def branches(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("choose"), list):
+                for branch in node["choose"]:
+                    yield branch
+            for val in node.values():
+                for found in branches(val):
+                    yield found
+        elif isinstance(node, list):
+            for item in node:
+                for found in branches(item):
+                    yield found
+
+    def alarms(branch):
+        return any(isinstance(s, dict) and s.get("event") == "guardian.major_alarm"
+                   for s in branch.get("sequence") or [])
+
+    auto = autos.get("Guardian: Master PIN Entry Handler") or {}
+    ends = [b for b in branches(auto)
+            if any(isinstance(s, dict)
+                   and s.get("action") == "script.guardian_clear_doorbell_exit_pin"
+                   for s in b.get("sequence") or [])]
+    if not ends:
+        problems.append("Master PIN Entry Handler no longer ends the phone-PIN window")
+    elif any(challenge_off not in (b.get("conditions") or []) for b in ends):
+        problems.append(
+            "Master PIN Entry Handler gives the PIN to the phone-PIN window while a "
+            "challenge is counting down: GRANTED, then the full alarm")
+
+    auto = autos.get("Guardian: Elevated Opening Supervisor") or {}
+    order = [("alarm" if alarms(b) else "same" if "same_passage" in json.dumps(b.get("conditions"))
+              else "", json.dumps(b.get("conditions"))) for b in branches(auto)]
+    kinds = [k for k, _ in order if k]
+    if "alarm" not in kinds or "same" not in kinds:
+        problems.append("Elevated Opening Supervisor has lost its instant siren or its "
+                        "reopening branch")
+    elif (kinds.index("same") < kinds.index("alarm")
+          or any(k == "alarm" and "same_passage" in text for k, text in order)):
+        problems.append("Elevated Opening Supervisor lets a recent passage quiet the "
+                        "instant siren")
+
+    auto = autos.get("Guardian: Door Left Open") or {}
+    armed = {t.get("id") for t in auto.get("triggers") or [] if isinstance(t, dict)
+             and t.get("entity_id") == "binary_sensor.guardian_elevated_mode"
+             and t.get("to") == "on" and t.get("for")}
+    used = set()
+    for branch in branches(auto):
+        if alarms(branch):
+            for cond in branch.get("conditions") or []:
+                if isinstance(cond, dict) and cond.get("condition") == "trigger":
+                    ids = cond.get("id")
+                    used |= set(ids if isinstance(ids, list) else [ids])
+    if not armed & used:
+        problems.append("Door Left Open never alarms for a door that was already open "
+                        "when elevated mode came on")
+
+    def dicts(node):
+        if isinstance(node, dict):
+            yield node
+        for val in (node.values() if isinstance(node, dict)
+                    else node if isinstance(node, list) else ()):
+            for found in dicts(val):
+                yield found
+
+    for auto in autos.values():
+        for group in dicts(auto):
+            conds = group.get("conditions")
+            if isinstance(conds, list) and {"condition": "trigger",
+                                            "id": "mfa_display_without_pending"} in conds:
+                missing = [e for e in ("guardian_doorbell_exit_pin", "guardian_entry_challenge")
+                           if {"condition": "state", "state": "off",
+                               "entity_id": "input_boolean." + e} not in conds]
+                if missing:
+                    problems.append(
+                        "%s resets the MFA screen after two minutes without asking %s, "
+                        "which cancels a longer window and its alarm"
+                        % (auto.get("alias"), " or ".join(missing)))
+    if problems:
+        rep.fail("automations.yaml: elevated mode's clocks trip over each other",
+                 "\n          ".join(problems),
+                 "See DEPLOY.md, fiftieth pass, section 6.")
+    else:
+        rep.ok("elevated mode's challenge, phone-PIN and open-door clocks agree")
 
 
 def check_startup_reachable_state(repo, rep):
@@ -3015,6 +3414,16 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    if yaml is None:
+        print("Guardian preflight needs PyYAML, and this Python does not have it.")
+        print("Nothing was checked.")
+        print()
+        print("    %s -m pip install pyyaml" % (sys.executable or "python"))
+        print()
+        print("Then run it again. On a system whose Python refuses pip, use a")
+        print("virtual environment, or the python3-yaml package.")
+        return 1
+
     repo = os.path.abspath(args.repo)
     print("Guardian preflight")
     print("  repo: %s" % repo)
@@ -3029,6 +3438,12 @@ def main(argv=None):
     check_line_endings(repo, rep)
     check_script_refs(repo, loaded, rep)
     check_automation_ids(repo, loaded, rep)
+    check_native_type_comparisons(repo, loaded, rep)
+    check_shared_door_evidence(repo, rep)
+    check_empty_scan_result_refused(repo, loaded, rep)
+    check_scan_never_waits(repo, loaded, rep)
+    check_delayed_sounds_recheck(repo, loaded, rep)
+    check_elevated_clocks(repo, loaded, rep)
     check_alert_ordering(repo, rep)
     check_blocking_call_capacity(repo, rep)
     check_startup_reachable_state(repo, rep)

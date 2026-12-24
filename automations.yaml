@@ -1,8 +1,8 @@
 - id: '1774279935578'
   alias: 'Guardian: RFID Scanned'
   description: Single dispatcher for both readers; avoids double-processing interior
-    scans. New firmware sends result/card_id/counter; a uid-only event is the
-    pre-authenticator overlap and is passed through for one-restart matching.
+    scans. Every event is passed through, including one with no result, so that
+    process_rfid_scan can refuse it and say so.
   triggers:
   - trigger: event
     event_type: esphome.rfid_scanned
@@ -281,7 +281,11 @@
       - condition: template
         value_template: "{{ st == 'GRANTED' }}"
       sequence:
+      # continue_on_error on the light in every branch that has to clear the
+      # screen afterwards: a portal that drops off the network at this moment
+      # raises here, and the verdict then stayed on the screen for good.
       - action: light.turn_on
+        continue_on_error: true
         target:
           entity_id: light.guardian_interior_portal_portal_led
         data:
@@ -310,6 +314,7 @@
           'UNSUPPORTED', 'ENROLL_PICK'] or (st | string).startswith('ENROLL_DUP') }}"
       sequence:
       - action: light.turn_on
+        continue_on_error: true
         target:
           entity_id: light.guardian_interior_portal_portal_led
         data:
@@ -351,6 +356,7 @@
         value_template: "{{ st == 'HOLD' }}"
       sequence:
       - action: light.turn_on
+        continue_on_error: true
         target:
           entity_id: light.guardian_interior_portal_portal_led
         data:
@@ -406,23 +412,30 @@
   mode: restart
 - id: '1775063433362'
   alias: 'Guardian: Door Open Direction'
-  description: Physical lever first, then authorized-reader intent if physics is
-    silent, then confirmed swing. A 20s RFID window no longer outranks a lever
-    that cannot move from outside. Unexplained opens are stashed until
-    door_closed so late swing can still classify them.
+  description: >-
+    Decides which way a person went through the door, from everything that is
+    known at the moment it opens. Every piece of evidence is worth points -
+    positive towards somebody coming in, negative towards somebody going out -
+    and the sum decides. Two different questions are kept apart: which SIDE the
+    door was opened from (the handle and the swing, which is what the alarm
+    cares about) and which WAY the person went (which is what presence cares
+    about). Somebody inside opening the door for a person who has just scanned
+    at the doorbell is opened from inside, and still an entry.
+
+    The sum, and what went into it, is on every event and in "Guardian Last
+    Opening". Unexplained opens are stashed until door_closed, when late swing
+    and handle movement can still classify them.
   triggers:
   - trigger: event
     event_type: esphome.door_opened
   actions:
   - choose:
-    # Physical inside + both windows: reader intent no longer disambiguates
-    # on its own. IMU / lever / recency pick which window this opening
-    # belongs to. Own reason values so Unscanned Key Entry (key_entry_no_lever)
-    # and Forgetful Exit (lever_rotation) are unaffected.
+    # Two windows open at once. The reason keeps its own values so Unscanned Key
+    # Entry (key_entry_no_lever) and Forgetful Exit (lever_rotation) are
+    # unaffected.
     - conditions:
       - condition: template
-        value_template: "{{ physical_inside and both_authorized and both_choice ==
-          'entry' }}"
+        value_template: "{{ both_authorized | bool and passage == 'entry' }}"
       sequence:
       - event: guardian.door_opened_from_outside
         event_data:
@@ -431,9 +444,11 @@
           reason: '{{ both_reason }}'
           verdict: '{{ verdict }}'
           device_confidence: '{{ device_confidence }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
     - conditions:
       - condition: template
-        value_template: "{{ physical_inside and both_authorized }}"
+        value_template: "{{ both_authorized | bool and passage == 'exit' }}"
       sequence:
       - event: guardian.door_opened_from_inside
         event_data:
@@ -442,11 +457,68 @@
           reason: '{{ both_reason }}'
           verdict: '{{ verdict }}'
           device_confidence: '{{ device_confidence }}'
-    # Lever agrees with an interior scan: keep recent_interior_rfid so
-    # Forgetful Exit (wants lever_rotation) stays quiet on a registered exit.
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
+    # LET IN. The handle turned, so somebody inside opened the door - and a card
+    # was accepted at the doorbell seconds earlier. That is a person being let
+    # in. It used to be "exit not registered", with the person who came in left
+    # recorded as Away.
     - conditions:
       - condition: template
-        value_template: '{{ physical_inside and exit_authorized }}'
+        value_template: "{{ passage == 'entry' and physical_inside | bool }}"
+      sequence:
+      - event: guardian.door_opened_from_outside
+        event_data:
+          timestamp: '{{ now().isoformat() }}'
+          confidence: medium
+          reason: let_in
+          lever_peak_deg: '{{ lever_peak }}'
+          device_confidence: '{{ device_confidence }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
+    - conditions:
+      - condition: template
+        value_template: "{{ passage == 'entry' and entry_authorized | bool }}"
+      sequence:
+      - event: guardian.door_opened_from_outside
+        event_data:
+          timestamp: '{{ now().isoformat() }}'
+          confidence: high
+          reason: recent_exterior_rfid
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
+    # Confirmed swing, lever at rest, during an interior RFID window: this is
+    # a key entry (or jimmy, F-18), not an exit. Prefer physics so Unscanned
+    # Key Entry still fires and presence is not flipped to Away.
+    - conditions:
+      - condition: template
+        value_template: "{{ passage == 'entry' and exit_authorized | bool }}"
+      sequence:
+      - event: guardian.door_opened_from_outside
+        event_data:
+          timestamp: '{{ now().isoformat() }}'
+          confidence: medium
+          reason: key_entry_during_exit_window
+          device_confidence: '{{ device_confidence }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
+    - conditions:
+      - condition: template
+        value_template: "{{ passage == 'entry' }}"
+      sequence:
+      - event: guardian.door_opened_from_outside
+        event_data:
+          timestamp: '{{ now().isoformat() }}'
+          confidence: medium
+          reason: key_entry_no_lever
+          device_confidence: '{{ device_confidence }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
+    # Keep recent_interior_rfid whether or not the lever agrees, so Forgetful
+    # Exit (wants lever_rotation) stays quiet on a registered exit.
+    - conditions:
+      - condition: template
+        value_template: "{{ passage == 'exit' and exit_authorized | bool }}"
       sequence:
       - event: guardian.door_opened_from_inside
         event_data:
@@ -455,14 +527,13 @@
           reason: recent_interior_rfid
           lever_peak_deg: '{{ lever_peak }}'
           device_confidence: '{{ device_confidence }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
     # The exterior of this door is a fixed plate with a euro cylinder - the
-    # inside lever physically cannot move during an entry from outside. A
-    # qualified lever rotation is proof of an opening from inside, including
-    # when an exterior RFID window is also running (the window is stale
-    # intent, not physics).
+    # inside lever physically cannot move during an entry from outside.
     - conditions:
       - condition: template
-        value_template: '{{ physical_inside }}'
+        value_template: "{{ passage == 'exit' }}"
       sequence:
       - event: guardian.door_opened_from_inside
         event_data:
@@ -471,69 +542,8 @@
           reason: lever_rotation
           lever_peak_deg: '{{ lever_peak }}'
           device_confidence: '{{ device_confidence }}'
-    - conditions:
-      - condition: template
-        value_template: "{{ both_authorized and both_choice == 'entry' }}"
-      sequence:
-      - event: guardian.door_opened_from_outside
-        event_data:
-          timestamp: '{{ now().isoformat() }}'
-          confidence: '{{ both_confidence }}'
-          reason: '{{ both_reason }}'
-          verdict: '{{ verdict }}'
-          device_confidence: '{{ device_confidence }}'
-    - conditions:
-      - condition: template
-        value_template: "{{ both_authorized and both_choice == 'exit' }}"
-      sequence:
-      - event: guardian.door_opened_from_inside
-        event_data:
-          timestamp: '{{ now().isoformat() }}'
-          confidence: '{{ both_confidence }}'
-          reason: '{{ both_reason }}'
-          verdict: '{{ verdict }}'
-          device_confidence: '{{ device_confidence }}'
-    # Confirmed swing, lever at rest, during an interior RFID window: this is
-    # a key entry (or jimmy, F-18), not an exit. Prefer physics so Unscanned
-    # Key Entry still fires and presence is not flipped to Away.
-    - conditions:
-      - condition: template
-        value_template: '{{ physical_outside and exit_authorized }}'
-      sequence:
-      - event: guardian.door_opened_from_outside
-        event_data:
-          timestamp: '{{ now().isoformat() }}'
-          confidence: medium
-          reason: key_entry_during_exit_window
-          device_confidence: '{{ device_confidence }}'
-    - conditions:
-      - condition: template
-        value_template: '{{ entry_authorized }}'
-      sequence:
-      - event: guardian.door_opened_from_outside
-        event_data:
-          timestamp: '{{ now().isoformat() }}'
-          confidence: high
-          reason: recent_exterior_rfid
-    - conditions:
-      - condition: template
-        value_template: '{{ exit_authorized }}'
-      sequence:
-      - event: guardian.door_opened_from_inside
-        event_data:
-          timestamp: '{{ now().isoformat() }}'
-          confidence: high
-          reason: recent_interior_rfid
-    - conditions:
-      - condition: template
-        value_template: '{{ physical_outside }}'
-      sequence:
-      - event: guardian.door_opened_from_outside
-        event_data:
-          timestamp: '{{ now().isoformat() }}'
-          confidence: medium
-          reason: key_entry_no_lever
-          device_confidence: '{{ device_confidence }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
     default:
     # Reed edge often fires before 1.5 deg of swing has integrated. Stash
     # this open and let "Guardian: Door Direction Late Resolve" classify it
@@ -544,6 +554,13 @@
       data:
         value: "{{ now().isoformat() }}|{{ trigger.event.data.device_id |
           default('', true) }}"
+    - action: input_text.set_value
+      continue_on_error: true
+      target:
+        entity_id: input_text.guardian_last_opening
+      data:
+        value: "{{ ('deferred|none|' ~ score ~ '|' ~ (as_timestamp(now()) | int(0))
+          ~ '|' ~ evidence)[:255] }}"
     - stop: Direction deferred until door_closed
   # Reached only when a branch above classified the opening. Clear a stale
   # pending from a previous unmatched open.
@@ -552,9 +569,25 @@
       entity_id: input_text.guardian_pending_direction
     data:
       value: none
+  # The verdict in one line that survives a restart, for the next "it said I
+  # left when I came in". Last, and guarded: bookkeeping must never stand
+  # between an opening and its event.
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_last_opening
+    data:
+      value: "{{ (passage ~ '|' ~ reason_out ~ '|' ~ score ~ '|' ~ (as_timestamp(now())
+        | int(0)) ~ '|' ~ evidence)[:255] }}"
   mode: queued
   max: 5
   variables:
+    # --- SHARED DOOR EVIDENCE: begin ---------------------------------------
+    # "Guardian: Door Open Direction" and "Guardian: Elevated Opening
+    # Supervisor" both carry this block and preflight fails if one copy differs
+    # from the other. It is pasted rather than shared because the only ways to
+    # share it (a script call, a custom template file) would put a step that can
+    # fail in front of the siren.
     verdict: "{{ trigger.event.data.verdict | default('unknown') | string | lower }}"
     device_confidence: '{{ trigger.event.data.confidence | default(0) | int(0) }}'
     lever_peak: '{{ trigger.event.data.lever_peak_deg | default(0) | float(0) }}'
@@ -566,57 +599,192 @@
       | string | lower == 'true' }}"
     imu_ok: "{{ trigger.event.data.imu_healthy | default('true') | string | lower
       == 'true' }}"
+    # Seconds since the handle sensor last changed, -1 when it has no reading.
+    handle_age: >-
+      {{ (now() - states.binary_sensor.guardian_interior_portal_handle_depressed.last_changed).total_seconds()
+         if states('binary_sensor.guardian_interior_portal_handle_depressed') in ['on', 'off'] else -1 }}
+    # NOBODY HOLDS A HANDLE DOWN FOR TEN SECONDS AND THEN OPENS THE DOOR. A bag
+    # hung on it, a sensor housing that slipped, or a rest position learned
+    # wrong all read "pressed" for hours - and used to make every opening one
+    # "from inside", a doorbell scan and a key in the lock included.
+    handle_stuck: >-
+      {{ (is_state('binary_sensor.guardian_interior_portal_handle_depressed', 'on')
+          and handle_age | float(-1) > 10)
+         or (lever_held | bool and lever_onset | float(-1) > 10000) }}
+    # F-21: prefer the authenticated ESPHome state channel. "off" counts for the
+    # portal's own look-back (2500 ms) because a 100 ms press is often over
+    # before the door event - but only when the portal agrees it saw one. A
+    # portal that has just reconnected also turns "off" at that instant, and
+    # that used to read as a hand on the handle.
+    lever_corroborated: >-
+      {{ (is_state('binary_sensor.guardian_interior_portal_handle_depressed', 'on')
+          and 0 <= handle_age | float(-1) <= 10)
+         or (is_state('binary_sensor.guardian_interior_portal_handle_depressed', 'off')
+             and 0 <= handle_age | float(-1) <= 2.5 and verdict == 'inside') }}
+    # The same press claimed by the door event itself, when the peak and onset
+    # look like a hand rather than a stale rest sample.
+    event_lever_ok: "{{ lever_held | bool and imu_ok | bool and lever_peak | float(0) >= 12
+      and 80 <= lever_onset | float(-1) <= 2500 }}"
+    physical_inside: '{{ lever_corroborated | bool or event_lever_ok | bool }}'
+    # The leaf swung with the handle at rest: the latch was drawn by a key. Only
+    # evidence while the handle can be read at all.
+    physical_outside: "{{ not (physical_inside | bool) and not (handle_stuck | bool)
+      and imu_ok | bool and swing_confirmed | bool and verdict != 'inside'
+      and device_confidence | int(0) >= 70 }}"
+    # "Believed empty" has to mean every OCCUPIED RESIDENT slot positively
+    # reads Away. Visitors are authorized keys, not occupants, and must not
+    # block or cause the empty-house siren. Empty rack positions (no 16-hex
+    # card_id) are not people either: counting them would make nine unused
+    # slots look like a full house, and a leftover At home after retire
+    # would suppress the siren forever. A slot that is unknown, unavailable,
+    # or flagged Stolen/Lost still says nothing about who is in the house,
+    # and treating silence as absence would turn a missing helper into an
+    # instant siren.
+    house_empty: >-
+      {% set ids = (states('sensor.guardian_rfid_slots') | string).split(',')
+                   | map('trim') | reject('eq', '') | list %}
+      {% set ns = namespace(all_away=true) %}
+      {% for i in ids %}
+        {% set c = states('input_text.rfid_' ~ i ~ '_card_id')
+                   | string | trim | lower %}
+        {% set occupied = c | length == 16 and c is match('^[0-9a-f]{16}$') %}
+        {% if occupied and states('input_select.rfid_' ~ i ~ '_policy') != 'visitor'
+             and states('input_select.rfid_' ~ i) != 'Away' %}
+          {% set ns.all_away = false %}
+        {% endif %}
+      {% endfor %}
+      {{ ns.all_away }}
+    # --- SHARED DOOR EVIDENCE: end -----------------------------------------
     entry_authorized: "{{ is_state('timer.guardian_entry_window', 'active') }}"
     exit_authorized: "{{ is_state('timer.guardian_exit_window', 'active') }}"
-    both_authorized: '{{ entry_authorized and exit_authorized }}'
-    # F-21: prefer the authenticated ESPHome state channel. Match the
-    # portal's handle_lookback (2500 ms), not the old 10 s window. A 100 ms
-    # qualified press is often gone before HA sees binary_sensor on, so also
-    # accept lever_held_at_open from this same device event when the peak and
-    # onset look like a real press rather than a stale IMU rest sample.
-    lever_corroborated: "{{ is_state('binary_sensor.guardian_interior_portal_handle_depressed',
-      'on') or (is_state('binary_sensor.guardian_interior_portal_handle_depressed',
-      'off') and (now() -
-      states.binary_sensor.guardian_interior_portal_handle_depressed.last_changed).total_seconds()
-      <= 2.5) }}"
-    event_lever_ok: "{{ lever_held and imu_ok and lever_peak >= 12 and lever_onset
-      >= 80 and lever_onset <= 2500 }}"
-    physical_inside: '{{ lever_corroborated or event_lever_ok }}'
-    physical_outside: '{{ (not physical_inside) and swing_confirmed and
-      device_confidence >= 70 }}'
-    # Both windows are 20s, so "finishes later" == "started later" == "scanned
-    # most recently". state_attr returns None on an idle timer; as_timestamp's
-    # second argument makes that 0 rather than raising.
+    both_authorized: '{{ entry_authorized | bool and exit_authorized | bool }}'
+    # Both windows are 20s, so "finishes later" == "scanned most recently", and
+    # the difference is how much more recently. state_attr returns None on an
+    # idle timer; as_timestamp's second argument makes that 0 rather than
+    # raising.
     entry_finishes: "{{ as_timestamp(state_attr('timer.guardian_entry_window',
       'finishes_at'), 0) | float(0) }}"
     exit_finishes: "{{ as_timestamp(state_attr('timer.guardian_exit_window',
       'finishes_at'), 0) | float(0) }}"
-    # Tie-break ladder, consulted only when BOTH windows are open:
-    #   1. Physical inside / outside - lever cannot move from outside.
-    #   2. IMU verdict when physics is silent.
-    #   3. Neither: assume the most recent scanner is the one at the door.
-    #      Ties resolve to entry, the conservative choice - it marks someone
-    #      "At home" rather than "Away" (see F-16).
-    both_choice: "{{ 'exit' if physical_inside
-      else ('entry' if physical_outside
-      else ('exit' if verdict == 'inside'
-      else ('entry' if verdict == 'outside'
-      else ('entry' if entry_finishes >= exit_finishes else 'exit')))) }}"
-    both_reason: "{{ 'both_windows_lever' if physical_inside
-      else ('both_windows_imu_verdict' if physical_outside or verdict in
-      ['inside', 'outside']
+    # CIRCUMSTANCE, WITH A GRAIN OF SALT. Each of these is true often enough by
+    # accident that all of them together may add up to no more than 15 points:
+    # never enough to outvote a handle or a scan, enough to break a tie.
+    # Camera sightings only count while Frigate is known to be running.
+    porch: "{{ (states('input_text.guardian_porch_person') | string).split('|') }}"
+    camera_live: >-
+      {% set seen = as_timestamp(states('input_datetime.guardian_frigate_last_seen'), 0) | float(0) %}
+      {{ states('input_text.guardian_frigate_camera_name') | string | trim
+           not in ['', 'none', 'unknown', 'unavailable']
+         and 0 <= as_timestamp(now()) - seen <= 180 }}
+    # Somebody in view before the door moved is somebody arriving more often than
+    # not. Nobody in view is only worth saying when the camera is running.
+    porch_before: >-
+      {% set t = as_timestamp(now()) %}
+      {% set s = (porch[0] | float(0)) if porch | count == 3 else 0 %}
+      {% set e = (porch[1] | float(0)) if porch | count == 3 else 0 %}
+      {{ s > 0 and s <= t and ((e == 0 and t - s <= 600) or (e > 0 and t - e <= 20)) }}
+    bell_recent: "{{ 0 <= as_timestamp(now()) - (as_timestamp(states('input_text.guardian_last_bell'),
+      0) | float(0)) <= 60 }}"
+    phone_arrived: >-
+      {% set raw = states('sensor.guardian_presence_trackers_resolved') | string %}
+      {% set ids = (raw if raw not in ['', 'none', 'unknown', 'unavailable'] else '')
+                   .replace(' ', '').split(',') | reject('eq', '') | list %}
+      {% set ns = namespace(n=0) %}
+      {% if ids | count > 0 %}
+        {% for s in expand(ids) %}
+          {% if s.state == 'home' and (now() - s.last_changed).total_seconds() <= 300 %}
+            {% set ns.n = ns.n + 1 %}
+          {% endif %}
+        {% endfor %}
+      {% endif %}
+      {{ ns.n > 0 }}
+    w_nudge: >-
+      {% set n = (8 if porch_before | bool else -6) if camera_live | bool else 0 %}
+      {% set n = n + (6 if bell_recent | bool else 0) + (6 if phone_arrived | bool else 0)
+                   + (6 if house_empty | bool else 0) %}
+      {{ [[n, 15] | min, -15] | max }}
+    # AN ACCEPTED CARD, 60 points. With two windows open the older scan loses up
+    # to 25 of them, four per second: ten seconds apart the newer scanner is the
+    # one at the door, two seconds apart it is anybody's guess and the
+    # circumstances above get a say.
+    #
+    # The one case where a doorbell scan counts for nothing: elevated mode, the
+    # handle turned, and every resident recorded Away. Nobody should be in there
+    # to let anybody in, so the scan cannot explain the handle and the
+    # supervisor must still see an opening from inside an empty house.
+    w_entry: >-
+      {% set d = exit_finishes | float(0) - entry_finishes | float(0) %}
+      {% if not (entry_authorized | bool) %}0
+      {%- elif both_authorized | bool %}{{ 60 - ([[d * 4, 0] | max, 25] | min | round(0) | int) }}
+      {%- elif physical_inside | bool and house_empty | bool
+               and is_state('binary_sensor.guardian_elevated_mode', 'on') %}0
+      {%- else %}60{% endif %}
+    w_exit: >-
+      {% set d = entry_finishes | float(0) - exit_finishes | float(0) %}
+      {% if not (exit_authorized | bool) %}0
+      {%- elif both_authorized | bool %}{{ -60 + ([[d * 4, 0] | max, 25] | min | round(0) | int) }}
+      {%- else %}-60{% endif %}
+    # THE HANDLE, 50 points - or 20 when a doorbell scan already explains why
+    # somebody inside is opening.
+    w_handle: >-
+      {% if not (physical_inside | bool) %}0
+      {%- elif w_entry | int(0) > 0 and not (exit_authorized | bool) %}-20
+      {%- else %}-50{% endif %}
+    # THE SWING WITH THE HANDLE STILL, 45 points - or 100 against a lone
+    # interior scan, because that is not a hint but a contradiction: from inside,
+    # this latch only opens with the handle.
+    w_swing: >-
+      {% if not (physical_outside | bool) %}0
+      {%- elif exit_authorized | bool and not (entry_authorized | bool) %}100
+      {%- else %}45{% endif %}
+    # The portal's own verdict where Home Assistant could not confirm it. Only
+    # to choose between two scans; on its own it is a claim, not evidence.
+    w_verdict: >-
+      {% if both_authorized | bool and not (physical_inside | bool)
+            and not (physical_outside | bool) and not (handle_stuck | bool) %}
+        {{ -45 if verdict == 'inside' else (45 if verdict == 'outside' else 0) }}
+      {% else %}0{% endif %}
+    score: "{{ w_entry | int(0) + w_exit | int(0) + w_handle | int(0) + w_swing | int(0)
+      + w_verdict | int(0) + w_nudge | int(0) }}"
+    # 20 points to be sure enough. Between two real scans somebody certainly went
+    # through, so the sign decides, and a dead heat is an entry - it marks
+    # someone "At home" rather than "Away" (see F-16).
+    passage: >-
+      {% set s = score | int(0) %}
+      {% if both_authorized | bool %}{{ 'entry' if s >= 0 else 'exit' }}
+      {%- else %}{{ 'entry' if s >= 20 else ('exit' if s <= -20 else 'uncertain') }}{% endif %}
+    evidence: >-
+      {% set all = [('doorbell scan', w_entry), ('portal scan', w_exit), ('handle', w_handle),
+                    ('swing, handle still', w_swing), ('portal verdict', w_verdict),
+                    ('camera/bell/phone', w_nudge)] %}
+      {% set ns = namespace(out=[]) %}
+      {% for name, w in all %}
+        {% if w | int(0) != 0 %}{% set ns.out = ns.out + [name ~ ' ' ~ ('%+d' % (w | int(0)))] %}{% endif %}
+      {% endfor %}
+      {{ (ns.out + (['handle stuck, ignored'] if handle_stuck | bool else [])) | join('; ')
+         or 'nothing' }}
+    both_reason: "{{ 'both_windows_lever' if physical_inside | bool
+      else ('both_windows_imu_verdict' if physical_outside | bool or (w_verdict | int(0)) != 0
       else 'both_windows_recency') }}"
-    both_confidence: "{{ 'high' if physical_inside or verdict in ['inside',
-      'outside']
-      else ('medium' if physical_outside or lever_corroborated else 'low') }}"
+    both_confidence: "{{ 'high' if physical_inside | bool or physical_outside | bool
+      or (w_verdict | int(0)) != 0 else ('medium' if (score | int(0)) | abs >= 20 else 'low') }}"
+    # The same names the branches above emit, for the one-line record only.
+    reason_out: >-
+      {% if both_authorized | bool %}{{ both_reason }}
+      {%- elif passage == 'entry' %}{{ 'let_in' if physical_inside | bool
+        else ('recent_exterior_rfid' if entry_authorized | bool
+        else ('key_entry_during_exit_window' if exit_authorized | bool else 'key_entry_no_lever')) }}
+      {%- else %}{{ 'recent_interior_rfid' if exit_authorized | bool else 'lever_rotation' }}{% endif %}
 - id: '1786500100020'
   alias: 'Guardian: Door Direction Late Resolve'
   description: >-
     Completes an opening that Door Open Direction deferred at the reed edge.
-    Close-time max_open_angle and closed_verdict recover key-entry swing that
-    had not integrated yet, and lever-during-open peeks the HA handle sensor
-    missed. Existing data-log of door_direction_resolved records the delayed
-    event. Never overrides an opening already classified at open.
+    By the time the door shuts the portal knows how far the leaf really swung
+    and when the handle moved, which is scored the same way as at the opening.
+    Handle movement is only proof of who OPENED the door in the first second
+    after it opened; in the last seconds before it shut it says somebody inside
+    closed it, which after a key entry is simply the person who came in. Never
+    overrides an opening already classified at open.
   triggers:
   - trigger: event
     event_type: esphome.door_closed
@@ -630,7 +798,7 @@
   - choose:
     - conditions:
       - condition: template
-        value_template: "{{ closed_verdict == 'inside' }}"
+        value_template: "{{ passage == 'exit' }}"
       sequence:
       - event: guardian.door_opened_from_inside
         event_data:
@@ -638,9 +806,11 @@
           confidence: high
           reason: lever_during_open
           device_confidence: '{{ close_confidence }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
     - conditions:
       - condition: template
-        value_template: '{{ max_open >= 5 }}'
+        value_template: "{{ passage == 'entry' }}"
       sequence:
       - event: guardian.door_opened_from_outside
         event_data:
@@ -649,16 +819,29 @@
           reason: key_entry_late_swing
           device_confidence: '{{ close_confidence }}'
           max_open_angle_deg: '{{ max_open }}'
+          score: '{{ score }}'
+          evidence: '{{ evidence }}'
     default:
     - event: guardian.door_direction_unknown
       event_data:
         timestamp: '{{ now().isoformat() }}'
         reason: no_reader_lever_or_swing_evidence
+        likely: "{{ 'entry' if score | int(0) >= 8 else ('exit' if score | int(0) <= -8 else 'none') }}"
+        score: '{{ score }}'
+        evidence: '{{ evidence }}'
   - action: input_text.set_value
     target:
       entity_id: input_text.guardian_pending_direction
     data:
       value: none
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_last_opening
+    data:
+      value: "{{ (passage ~ '|' ~ ('lever_during_open' if passage == 'exit' else
+        ('key_entry_late_swing' if passage == 'entry' else 'unknown')) ~ '|' ~ score ~ '|'
+        ~ (as_timestamp(now()) | int(0)) ~ '|' ~ evidence)[:255] }}"
   mode: queued
   max: 5
   variables:
@@ -674,6 +857,218 @@
       {% set pending_dev = parts[1] | trim if parts | count > 1 else '' %}
       {{ pending_dev == '' or pending_dev == (trigger.event.data.device_id |
          default('', true) | string) }}
+    opened_at: "{{ as_timestamp(pending_raw.split('|')[0], 0) | float(0) }}"
+    # Milliseconds, from a portal that reports them. Absent on older firmware,
+    # which can only say that the handle moved at some point while the door was
+    # open; that keeps meaning "opened from inside", as it always has.
+    first_ms: '{{ trigger.event.data.lever_first_after_open_ms | default(-1) | int(-1) }}'
+    last_ms: '{{ trigger.event.data.lever_last_before_close_ms | default(-1) | int(-1) }}'
+    timed: '{{ trigger.event.data.lever_first_after_open_ms is defined }}'
+    handle_stuck: >-
+      {{ is_state('binary_sensor.guardian_interior_portal_handle_depressed', 'on')
+         and opened_at | float(0) > 0
+         and as_timestamp(states.binary_sensor.guardian_interior_portal_handle_depressed.last_changed)
+             < opened_at | float(0) - 10 }}
+    lever_opened: >-
+      {{ (0 <= first_ms | int(-1) <= 800) if timed | bool
+         else (closed_verdict == 'inside' and not (handle_stuck | bool)) }}
+    lever_closed: '{{ timed | bool and 0 <= last_ms | int(-1) <= 3000 }}'
+    lever_between: "{{ timed | bool and first_ms | int(-1) > 800 }}"
+    # CIRCUMSTANCE, WITH A GRAIN OF SALT. Each of these is true often enough by
+    # accident that all of them together may add up to no more than 15 points:
+    # never enough to outvote a handle or a scan, enough to break a tie.
+    # Camera sightings only count while Frigate is known to be running.
+    porch: "{{ (states('input_text.guardian_porch_person') | string).split('|') }}"
+    camera_live: >-
+      {% set seen = as_timestamp(states('input_datetime.guardian_frigate_last_seen'), 0) | float(0) %}
+      {{ states('input_text.guardian_frigate_camera_name') | string | trim
+           not in ['', 'none', 'unknown', 'unavailable']
+         and 0 <= as_timestamp(now()) - seen <= 180 }}
+    # The camera again, now that the whole opening is over: somebody first seen
+    # after the door opened, with nobody there before, walked out through it.
+    w_nudge: >-
+      {% set t = opened_at | float(0) %}
+      {% set s = (porch[0] | float(0)) if porch | count == 3 else 0 %}
+      {% set e = (porch[1] | float(0)) if porch | count == 3 else 0 %}
+      {% set n = 0 %}
+      {% if camera_live | bool and t > 0 and s > 0 %}
+        {% if s <= t - 1 and ((e == 0 and t - s <= 600) or e >= t - 20) %}{% set n = 8 %}
+        {% elif s > t %}{% set n = -8 %}{% endif %}
+      {% endif %}
+      {% set n = n + (6 if as_timestamp(states('input_text.guardian_last_bell'), 0) | float(0) >= t - 60 else 0) %}
+      {{ [[n, 15] | min, -15] | max }}
+    w_handle: >-
+      {% if lever_opened | bool %}-50
+      {%- elif lever_between | bool and max_open | float(0) < 5 %}-40
+      {%- elif lever_closed | bool %}10
+      {%- else %}0{% endif %}
+    w_swing: "{{ 45 if max_open | float(0) >= 5 and not (lever_opened | bool) else 0 }}"
+    score: "{{ w_handle | int(0) + w_swing | int(0) + w_nudge | int(0) }}"
+    passage: "{{ 'entry' if score | int(0) >= 20 else ('exit' if score | int(0) <= -20
+      else 'uncertain') }}"
+    evidence: >-
+      {% set all = [('handle at the opening' if lever_opened | bool else
+                     ('handle while closing' if lever_closed | bool else 'handle while open'), w_handle),
+                    ('swing, handle still', w_swing), ('camera/bell', w_nudge)] %}
+      {% set ns = namespace(out=[]) %}
+      {% for name, w in all %}
+        {% if w | int(0) != 0 %}{% set ns.out = ns.out + [name ~ ' ' ~ ('%+d' % (w | int(0)))] %}{% endif %}
+      {% endfor %}
+      {{ (ns.out + (['handle stuck, ignored'] if handle_stuck | bool else [])) | join('; ')
+         or 'nothing' }}
+# SECOND LOOK, ONE: the card came after the door.
+#
+# Door opened with the handle, THEN the card tapped on the interior reader, then
+# out and shut. The exit window that tap opens faces a door that is already
+# open, so no opening could ever complete it: it expired, and the person who
+# left stayed recorded At home. When the door shuts inside that window and
+# nobody's hand was on the inside handle to shut it, the tap was the exit.
+#
+# Needs the handle timings from a 2.34 portal. Without them there is no telling
+# who shut the door, so nothing happens.
+- id: '1786500100021'
+  alias: 'Guardian: Exit Scanned After Opening'
+  description: >-
+    Completes an interior scan that was made while the door already stood open,
+    once the door shuts without anybody inside having shut it by the handle.
+  triggers:
+  - trigger: event
+    event_type: esphome.door_closed
+  conditions:
+  - condition: template
+    value_template: '{{ timed | bool and not closed_from_inside | bool }}'
+  - condition: template
+    value_template: "{{ last | count >= 4 and last[0] == 'exit' and last[1] == 'lever_rotation' }}"
+  # The opening on record is this one, and the scan came after it.
+  - condition: template
+    value_template: "{{ (last[3] | float(0) - opened_at | float(0)) | abs <= 5 }}"
+  - condition: template
+    value_template: >-
+      {{ is_state('timer.guardian_exit_window', 'active')
+         and as_timestamp(state_attr('timer.guardian_exit_window', 'finishes_at'), 0) | float(0) - 20
+             > opened_at | float(0) }}
+  - condition: state
+    entity_id: binary_sensor.guardian_elevated_mode
+    state: 'off'
+  actions:
+  - event: guardian.door_opened_from_inside
+    event_data:
+      timestamp: '{{ now().isoformat() }}'
+      confidence: medium
+      reason: scan_after_opening
+      evidence: portal scan while the door was open; not closed by the inside handle
+  mode: single
+  variables:
+    timed: '{{ trigger.event.data.lever_last_before_close_ms is defined }}'
+    closed_from_inside: '{{ 0 <= trigger.event.data.lever_last_before_close_ms | default(-1) | int(-1) <= 3000 }}'
+    opened_at: "{{ as_timestamp(now()) - (trigger.event.data.dwell_ms | default(0) | float(0)) / 1000 }}"
+    last: "{{ (states('input_text.guardian_last_opening') | string).split('|') }}"
+# SECOND LOOK, TWO: scanned to leave, opened, and stayed in.
+#
+# Taking in a parcel is the ordinary case. The opening completed the exit, so
+# the person is Away on the record and at home in fact - which is the state that
+# lets the instant siren through. Undone only on strong evidence, all of it at
+# once: one card, nobody else recorded home, the inside handle used to shut the
+# door, and a linked phone that says somebody is home. Anything less is left for
+# the next scan to correct.
+- id: '1786500100022'
+  alias: 'Guardian: Exit Not Taken'
+  description: >-
+    Puts one resident back to At home when they scanned out, opened the door and
+    then demonstrably shut it from inside with nobody else in the house.
+  triggers:
+  - trigger: event
+    event_type: guardian.passage_completed
+    event_data:
+      direction: exit
+  actions:
+  - variables:
+      slot: "{{ trigger.event.data.slots | default('') | string | trim }}"
+  - condition: template
+    value_template: "{{ (slot | string | trim) in ((states('sensor.guardian_rfid_slots') | string).split(',')
+      | map('trim') | reject('eq', '') | list) }}"
+  - wait_for_trigger:
+    - trigger: event
+      event_type: esphome.door_closed
+    timeout: 00:10:00
+    continue_on_timeout: false
+  - condition: template
+    value_template: >-
+      {{ 0 <= wait.trigger.event.data.lever_last_before_close_ms | default(-1) | int(-1) <= 3000 }}
+  # The presence write this undoes happens in "Complete Authorized Passage",
+  # after the event that started this run. The door cannot open and shut faster
+  # than that, but the reading below must not depend on it.
+  - delay: 00:00:01
+  - condition: template
+    value_template: "{{ is_state('input_select.rfid_' ~ (slot | string | trim), 'Away')
+      and states('input_select.rfid_' ~ (slot | string | trim) ~ '_policy') != 'visitor' }}"
+  - condition: template
+    value_template: >-
+      {% set ns = namespace(home=0) %}
+      {% for i in (states('sensor.guardian_rfid_slots') | string).split(',')
+                  | map('trim') | reject('eq', '') | list %}
+        {% if is_state('input_select.rfid_' ~ i, 'At home') %}{% set ns.home = ns.home + 1 %}{% endif %}
+      {% endfor %}
+      {% set raw = states('sensor.guardian_presence_trackers_resolved') | string %}
+      {% set ids = (raw if raw not in ['', 'none', 'unknown', 'unavailable'] else '')
+                   .replace(' ', '').split(',') | reject('eq', '') | list %}
+      {{ ns.home == 0 and ids | count > 0
+         and expand(ids) | selectattr('state', 'eq', 'home') | list | count > 0 }}
+  - action: input_select.select_option
+    target:
+      entity_id: input_select.rfid_{{ slot | string | trim }}
+    data:
+      option: At home
+  - event: guardian.presence_corrected
+    event_data:
+      slot: '{{ slot | string | trim }}'
+      name: >-
+        {% set raw = states('input_text.rfid_' ~ (slot | string | trim) ~ '_name') | string | trim %}
+        {{ raw if raw not in ['', 'unknown', 'unavailable'] else 'Key ' ~ (slot | string | trim) }}
+      source: door_closed
+      from: Away
+      to: At home
+      timestamp: '{{ now().isoformat() }}'
+  mode: restart
+# One line about the person on the door camera, for the direction score. An
+# automation rather than a template sensor because this install already proves
+# that automations can listen to Frigate. Written when somebody appears and when
+# they leave, not on every frame in between.
+- id: '1786500100023'
+  alias: 'Guardian: Porch Person Record'
+  description: Remembers when a person was last in view of the door camera, as
+    "start|end|id", so an opening can be read against it.
+  triggers:
+  - trigger: mqtt
+    topic: frigate/events
+  conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.payload_json.type | default('') in ['new', 'end']
+         and trigger.payload_json.after.label | default('') == 'person'
+         and trigger.payload_json.after.camera | default('') == states('input_text.guardian_frigate_camera_name')
+         and not (trigger.payload_json.after.false_positive | default(false)) }}
+  # The end of somebody else's visit must not close the record of the person
+  # still standing there.
+  - condition: template
+    value_template: >-
+      {% set held = (states('input_text.guardian_porch_person') | string).split('|') %}
+      {{ trigger.payload_json.type == 'new'
+         or held | count != 3 or held[2] == (trigger.payload_json.after.id | default('') | string)[-12:] }}
+  actions:
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_porch_person
+    data:
+      value: >-
+        {{ (trigger.payload_json.after.start_time | float(0) | int(0)) ~ '|'
+           ~ ((trigger.payload_json.after.end_time | default(none, true) | float(as_timestamp(now()))) | int(0)
+              if trigger.payload_json.type == 'end' else 0)
+           ~ '|' ~ (trigger.payload_json.after.id | default('') | string)[-12:] }}
+  mode: queued
+  max: 10
+  max_exceeded: silent
 - id: '1775063494119'
   alias: 'Guardian: Forgetful Exit Warning'
   description: Warns when the interior handle precedes an opening without an interior
@@ -1161,6 +1556,21 @@
             {{- (' · SS: ' ~ (state_attr('binary_sensor.guardian_elevated_mode', 'source')
                 | default('', true) | string))
                 if is_state('binary_sensor.guardian_elevated_mode', 'on') else '' }}
+    # THE SAME PASSAGE, NOT A NEW ONE. Somebody has just been through with card
+    # and PIN, and the door springs back off its latch, or is opened again for a
+    # bag. That was a second challenge - the tone starting over behind a person
+    # who had already been welcomed in, and an alarm half a minute later if they
+    # had walked on. After an exit there was nobody left inside to answer it.
+    #
+    # Fifteen seconds from the door shutting, never more than three minutes from
+    # the authentication itself. Below the instant siren above, so this can never
+    # quiet that; and a door that then stays open still belongs to "Guardian: Door
+    # Left Open".
+    - conditions:
+      - condition: template
+        value_template: '{{ same_passage | bool(false) }}'
+      sequence:
+      - stop: Reopened within seconds of an authenticated passage.
     default:
     # How long this particular challenge gets. An inside opening with the cards
     # reading empty and nothing corroborating it is the case that used to fire
@@ -1219,6 +1629,35 @@
         - action: input_boolean.turn_on
           target:
             entity_id: input_boolean.guardian_challenge_card_ok
+      # A card read at the doorbell a moment ago and taken for somebody LEAVING,
+      # because it was still recorded At home. The door has now opened, so they
+      # are coming in: that scan is the card half of this challenge, and the
+      # phone-PIN window it opened ends below. Left running side by side, the PIN
+      # typed at the keypad answered the phone window, the portal said GRANTED
+      # and played the welcome - and this countdown went on to the full alarm.
+      - conditions:
+        - condition: template
+          value_template: "{{ doorbell_card | string | trim not in ['', 'none'] }}"
+        sequence:
+        - action: input_text.set_value
+          continue_on_error: true
+          target:
+            entity_id: input_text.guardian_mfa_also
+          data:
+            value: none
+        - action: input_text.set_value
+          target:
+            entity_id: input_text.pending_mfa_slot
+          data:
+            value: '{{ doorbell_card | string | trim }}'
+        - action: input_text.set_value
+          target:
+            entity_id: input_text.pending_mfa_source
+          data:
+            value: doorbell
+        - action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.guardian_challenge_card_ok
       default:
       - action: input_boolean.turn_off
         target:
@@ -1261,6 +1700,26 @@
           {{ '00:%02d:%02d' % (
                (challenge_seconds | int(30)) // 60,
                (challenge_seconds | int(30)) % 60) }}
+    # After the clock is running, so nothing here can stand in front of it.
+    - if:
+      - condition: template
+        value_template: "{{ doorbell_card | string | trim not in ['', 'none'] }}"
+      then:
+      - action: timer.cancel
+        target:
+          entity_id: timer.guardian_doorbell_exit_pin_window
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.guardian_doorbell_exit_pin
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.guardian_doorbell_exit_slot
+        data:
+          value: none
+      - action: persistent_notification.dismiss
+        continue_on_error: true
+        data:
+          notification_id: guardian_doorbell_exit_pin
     - action: script.guardian_set_display
       data:
         value: "{{ 'MFA' if is_state('input_boolean.guardian_challenge_card_ok', 'on')
@@ -1312,14 +1771,26 @@
         variables:
           category: security
           severity: urgent
-          title: '🚨 Guardian: unauthorised opening'
+          # A family arriving scans at the doorbell and then opens the door, and
+          # every phone in the house was told "unauthorised opening, no card scan".
+          title: >-
+            {{ '🔐 Guardian: door open, waiting for the PIN'
+               if is_state('input_boolean.guardian_challenge_card_ok', 'on')
+               else '🚨 Guardian: unauthorised opening' }}
           message: >-
             The door opened {{ 'from inside' if origin == 'inside'
             else ('from outside with a key' if origin == 'outside'
-            else 'from an unresolved direction') }} with no card scan while
-            elevated mode was on. A {{ challenge_seconds | int(30) }}s
-            authentication challenge is running at the portal - a registered card
-            AND the master PIN. If nobody answers it, this becomes a full alarm.
+            else 'from an unresolved direction') }}
+            {% if is_state('input_boolean.guardian_challenge_card_ok', 'on') %}
+            after a registered card was accepted, while elevated mode was on. The
+            master PIN has to be entered at the portal within
+            {{ challenge_seconds | int(30) }}s.
+            {% else %}
+            with no card scan while elevated mode was on. A
+            {{ challenge_seconds | int(30) }}s authentication challenge is running
+            at the portal - a registered card AND the master PIN.
+            {% endif %}
+            If nobody answers it, this becomes a full alarm.
           payload:
             priority: high
             ttl: 0
@@ -1328,11 +1799,22 @@
     # quiet enough that a forgotten scan does not wake the street. The tone is
     # the existing MFA challenge sound - it already means "authenticate now", so
     # no new DFPlayer file is needed.
+    #
+    # THE FLAG IS READ AGAIN AFTER THE WAIT, and the wait ends with it. This was
+    # a plain five-second delay between the test and the press, so a challenge
+    # answered during the wait got one more "authenticate now" up to five seconds
+    # after the welcome, and an unanswered one played it over the first seconds
+    # of the siren (a new track replaces the one that is playing).
     - repeat:
         while:
         - condition: state
           entity_id: input_boolean.guardian_entry_challenge
           state: 'on'
+        - condition: not
+          conditions:
+          - condition: state
+            entity_id: input_text.portal_display_state
+            state: ALARM
         # Bounded so a stranded flag cannot chirp forever; the timeout
         # automation ends a real challenge long before this.
         - condition: template
@@ -1341,16 +1823,30 @@
         # Delay first, press second. The opening edge is already covered by the
         # one-shot press up at the top of this branch; pressing again here on
         # iteration one would double-chirp the same instant.
-        - delay: 00:00:05
-        - action: button.press
-          target:
-            entity_id: button.guardian_interior_portal_play_mfa_challenge
-          continue_on_error: true
+        - wait_template: >-
+            {{ not is_state('input_boolean.guardian_entry_challenge', 'on')
+               or is_state('input_text.portal_display_state', 'ALARM') }}
+          timeout: 00:00:05
+          continue_on_timeout: true
+        - if:
+          - condition: state
+            entity_id: input_boolean.guardian_entry_challenge
+            state: 'on'
+          - condition: not
+            conditions:
+            - condition: state
+              entity_id: input_text.portal_display_state
+              state: ALARM
+          then:
+          - action: button.press
+            target:
+              entity_id: button.guardian_interior_portal_play_mfa_challenge
+            continue_on_error: true
   # single, not restart. This was restart "so the chirp loop of a superseded run
   # is torn down rather than overlapping a new one" - a case the conditions above
   # already make unreachable, because a second reed edge while
   # guardian_entry_challenge is on never starts a run at all, and the chirp loop
-  # self-terminates within one 5s iteration when that flag goes off.
+  # ends the moment that flag goes off.
   #
   # What restart DID reach was the one window the conditions cannot cover. The
   # run opens with a wait_for_trigger of up to three seconds before it turns the
@@ -1376,10 +1872,16 @@
     # events, so waiting for them would race the window condition above against
     # the thing that clears it.
     #
-    # The direction rules below are the ones "Guardian: Door Open Direction"
-    # applies to the same payload. Keep the two in step - physical_inside
-    # accepts the HA handle sensor (2.5s lookback) or a sane lever_held_at_open
-    # on this device event, because a 100 ms press often never reaches HA (F-21).
+    # The alarm asks one question only: which SIDE was the door opened from. The
+    # circumstances the direction score also weighs - camera, bell, phones - are
+    # deliberately absent here. They may help decide whose presence to change;
+    # they may neither start a siren nor talk one down.
+    # --- SHARED DOOR EVIDENCE: begin ---------------------------------------
+    # "Guardian: Door Open Direction" and "Guardian: Elevated Opening
+    # Supervisor" both carry this block and preflight fails if one copy differs
+    # from the other. It is pasted rather than shared because the only ways to
+    # share it (a script call, a custom template file) would put a step that can
+    # fail in front of the siren.
     verdict: "{{ trigger.event.data.verdict | default('unknown') | string | lower }}"
     device_confidence: '{{ trigger.event.data.confidence | default(0) | int(0) }}'
     lever_peak: '{{ trigger.event.data.lever_peak_deg | default(0) | float(0) }}'
@@ -1391,23 +1893,38 @@
       | string | lower == 'true' }}"
     imu_ok: "{{ trigger.event.data.imu_healthy | default('true') | string | lower
       == 'true' }}"
-    # Evaluated once, at the reed edge, before anything downstream can cancel a
-    # timer. Only decides WHETHER to wait for a completion announcement; it is
-    # never on its own a reason to stay quiet.
-    window_active: "{{ is_state('timer.guardian_entry_window', 'active')
-      or is_state('timer.guardian_exit_window', 'active') }}"
-    lever_corroborated: "{{ is_state('binary_sensor.guardian_interior_portal_handle_depressed',
-      'on') or (is_state('binary_sensor.guardian_interior_portal_handle_depressed',
-      'off') and (now() -
-      states.binary_sensor.guardian_interior_portal_handle_depressed.last_changed).total_seconds()
-      <= 2.5) }}"
-    event_lever_ok: "{{ lever_held and imu_ok and lever_peak >= 12 and lever_onset
-      >= 80 and lever_onset <= 2500 }}"
-    physical_inside: '{{ lever_corroborated or event_lever_ok }}'
-    physical_outside: '{{ (not physical_inside) and swing_confirmed and
-      device_confidence >= 70 }}'
-    origin: "{{ 'inside' if physical_inside
-      else ('outside' if physical_outside else 'unknown') }}"
+    # Seconds since the handle sensor last changed, -1 when it has no reading.
+    handle_age: >-
+      {{ (now() - states.binary_sensor.guardian_interior_portal_handle_depressed.last_changed).total_seconds()
+         if states('binary_sensor.guardian_interior_portal_handle_depressed') in ['on', 'off'] else -1 }}
+    # NOBODY HOLDS A HANDLE DOWN FOR TEN SECONDS AND THEN OPENS THE DOOR. A bag
+    # hung on it, a sensor housing that slipped, or a rest position learned
+    # wrong all read "pressed" for hours - and used to make every opening one
+    # "from inside", a doorbell scan and a key in the lock included.
+    handle_stuck: >-
+      {{ (is_state('binary_sensor.guardian_interior_portal_handle_depressed', 'on')
+          and handle_age | float(-1) > 10)
+         or (lever_held | bool and lever_onset | float(-1) > 10000) }}
+    # F-21: prefer the authenticated ESPHome state channel. "off" counts for the
+    # portal's own look-back (2500 ms) because a 100 ms press is often over
+    # before the door event - but only when the portal agrees it saw one. A
+    # portal that has just reconnected also turns "off" at that instant, and
+    # that used to read as a hand on the handle.
+    lever_corroborated: >-
+      {{ (is_state('binary_sensor.guardian_interior_portal_handle_depressed', 'on')
+          and 0 <= handle_age | float(-1) <= 10)
+         or (is_state('binary_sensor.guardian_interior_portal_handle_depressed', 'off')
+             and 0 <= handle_age | float(-1) <= 2.5 and verdict == 'inside') }}
+    # The same press claimed by the door event itself, when the peak and onset
+    # look like a hand rather than a stale rest sample.
+    event_lever_ok: "{{ lever_held | bool and imu_ok | bool and lever_peak | float(0) >= 12
+      and 80 <= lever_onset | float(-1) <= 2500 }}"
+    physical_inside: '{{ lever_corroborated | bool or event_lever_ok | bool }}'
+    # The leaf swung with the handle at rest: the latch was drawn by a key. Only
+    # evidence while the handle can be read at all.
+    physical_outside: "{{ not (physical_inside | bool) and not (handle_stuck | bool)
+      and imu_ok | bool and swing_confirmed | bool and verdict != 'inside'
+      and device_confidence | int(0) >= 70 }}"
     # "Believed empty" has to mean every OCCUPIED RESIDENT slot positively
     # reads Away. Visitors are authorized keys, not occupants, and must not
     # block or cause the empty-house siren. Empty rack positions (no 16-hex
@@ -1431,6 +1948,34 @@
         {% endif %}
       {% endfor %}
       {{ ns.all_away }}
+    # --- SHARED DOOR EVIDENCE: end -----------------------------------------
+    # Evaluated once, at the reed edge, before anything downstream can cancel a
+    # timer. Only decides WHETHER to wait for a completion announcement; it is
+    # never on its own a reason to stay quiet.
+    window_active: "{{ is_state('timer.guardian_entry_window', 'active')
+      or is_state('timer.guardian_exit_window', 'active') }}"
+    origin: "{{ 'inside' if physical_inside | bool
+      else ('outside' if physical_outside | bool else 'unknown') }}"
+    # The slot behind a doorbell-exit window opened in the last minute, else none.
+    doorbell_card: >-
+      {% set s = states('input_text.guardian_doorbell_exit_slot') | string | trim %}
+      {% set ids = (states('sensor.guardian_rfid_slots') | string).split(',')
+                   | map('trim') | reject('eq', '') | list %}
+      {{ s if s in ids and is_state('input_boolean.guardian_doorbell_exit_pin', 'on')
+         and (as_timestamp(now()) - as_timestamp(
+              states.input_boolean.guardian_doorbell_exit_pin.last_changed, 0)) <= 60
+         else 'none' }}
+    # Both helpers read none after a restart, and unknown on an install without
+    # them: float(0) then makes this false and the opening is challenged. Never
+    # while a scan is waiting for its PIN: that is the next person, whose own
+    # clock has to be taken over by a challenge or it ends in the alarm.
+    same_passage: >-
+      {% set ok = states('input_text.guardian_passage_ok_at') | float(0) %}
+      {% set shut = states('input_text.guardian_door_shut_at') | float(0) %}
+      {% set t = as_timestamp(now()) %}
+      {{ ok > 0 and 0 <= t - ok <= 180 and t - ([ok, shut] | max) <= 15
+         and not is_state('input_boolean.portal_mfa_pending', 'on')
+         and not is_state('input_boolean.guardian_doorbell_exit_pin', 'on') }}
     # Independent corroboration for house_empty, and the ONLY thing that can now
     # authorise an instant siren. Phone presence does not depend on anyone
     # remembering to scan, which is the exact weakness of the card reading above:
@@ -1496,6 +2041,12 @@
       - condition: state
         entity_id: input_boolean.guardian_doorbell_exit_pin
         state: 'on'
+      # Never while a challenge is counting down: the PIN belongs to the clock
+      # that ends in the alarm. guardian_clear_entry_challenge ends this window
+      # as well.
+      - condition: state
+        entity_id: input_boolean.guardian_entry_challenge
+        state: 'off'
       sequence:
       - action: script.guardian_clear_doorbell_exit_pin
         data:
@@ -1591,16 +2142,26 @@
             value_template: "{{ is_state('binary_sensor.guardian_interior_portal_door_contact', 'off')
               or door_open_before_mfa | bool }}"
           sequence:
+          # Everybody who scanned for this PIN goes through on it. Quiet, so one
+          # PIN is one welcome.
+          - repeat:
+              for_each: >-
+                {{ (states('input_text.guardian_mfa_also') | string).split(',')
+                   | map('trim') | select('in', (states('sensor.guardian_rfid_slots')
+                   | string).split(',') | map('trim') | reject('eq', '') | list) | list }}
+              sequence:
+              - action: script.guardian_authorize_passage
+                continue_on_error: true
+                data:
+                  slot: '{{ repeat.item }}'
+                  source: '{{ source }}'
+                  quiet: true
+          # This script shows GRANTED and plays the welcome itself. They were
+          # repeated here, so the sound started twice.
           - action: script.guardian_authorize_passage
             data:
               slot: '{{ slot }}'
               source: '{{ source }}'
-          - action: script.guardian_set_display
-            data:
-              value: GRANTED
-          - action: button.press
-            target:
-              entity_id: button.guardian_interior_portal_play_welcome
         - conditions:
           - condition: template
             value_template: "{{ (slot | string | trim) in ((states('sensor.guardian_rfid_slots')
@@ -1771,8 +2332,16 @@
     event_type: esphome.doorbell_pressed
   actions:
   - action: button.press
+    continue_on_error: true
     target:
       entity_id: button.guardian_interior_portal_play_doorbell
+  # When, for the direction score. After the chime, which is the point of this.
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_last_bell
+    data:
+      value: '{{ now().isoformat() }}'
   mode: restart
 - id: '1782305575426'
   alias: 'Guardian: Dismiss Alarm from Phone'
@@ -1891,6 +2460,13 @@
         entity_id: input_text.guardian_last_entry
       data:
         value: "{{ slots | join(',') }}|{{ as_timestamp(now()) | int(0) }}"
+  # Either direction: the supervisor lets this same door reopen for a moment.
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_passage_ok_at
+    data:
+      value: '{{ as_timestamp(now()) | int(0) }}'
   - repeat:
       for_each: '{{ slots }}'
       sequence:
@@ -1954,6 +2530,24 @@
       else states('input_text.pending_exit_slot') | string).split(',')
       | map('trim') | select('in', (states('sensor.guardian_rfid_slots') | string).split(',')
       | map('trim') | reject('eq', '') | list) | unique | list }}"
+- id: '1787318400012'
+  alias: 'Guardian: Door Shut Record'
+  description: >-
+    When the door last shut, for the Elevated Opening Supervisor: a door that
+    opens again within seconds of an authenticated passage is the same passage.
+    Its own automation because the supervisor may be busy with a challenge.
+  triggers:
+  - trigger: event
+    event_type: esphome.door_closed
+  actions:
+  - action: input_text.set_value
+    continue_on_error: true
+    target:
+      entity_id: input_text.guardian_door_shut_at
+    data:
+      value: '{{ as_timestamp(now()) | int(0) }}'
+  mode: queued
+  max: 5
 - id: '1786384452124'
   alias: 'Guardian: Clear Expired Passage'
   triggers:
@@ -2014,8 +2608,11 @@
         category: security
         severity: important
         title: '⚠️ Guardian: unexplained door opening'
-        message: The door opened with no card scan and no handle motion. Presence
-          was not changed.
+        message: >-
+          The door opened with no card scan and no handle motion. Presence
+          was not changed.{{ {'entry': ' Best guess: somebody came in.',
+          'exit': ' Best guess: somebody went out.'}.get(
+          trigger.event.data.likely | default('none', true) | string, '') }}
         payload:
           priority: high
           ttl: 0
@@ -2447,8 +3044,8 @@
       notification_id: guardian_enrollment_timeout
       title: 'Guardian: enrollment mode expired'
       message: >-
-        Enrollment mode was left on with no card presented and has been switched
-        off automatically. No card was added. Turn it back on to continue.
+        Enrollment mode was left on with no further card presented and has been
+        switched off automatically. Turn it back on to continue.
   mode: single
 - id: '1786500000020'
   alias: 'Guardian: PIN Change Mode Changed'
@@ -2581,10 +3178,12 @@
         entity_id: input_number.guardian_pin_change_fails
       data:
         value: 0
+    # GRANTED is the handler's "PIN changed" screen. It clears itself after
+    # three seconds, and clearing it here wiped it before anybody could read it.
     - if:
       - condition: template
         value_template: "{{ states('input_text.portal_display_state')
-          not in ['ALARM', 'IDLE', 'CHALLENGE', 'MFA'] }}"
+          not in ['ALARM', 'IDLE', 'CHALLENGE', 'MFA', 'GRANTED'] }}"
       then:
       - action: script.guardian_set_display
         data:
@@ -3530,7 +4129,10 @@
   #
   # Clearing grants nothing: a fresh scan and PIN are still required, and the
   # Elevated Opening Supervisor still alarms on any unauthorised opening.
+  # continue_on_error: the alarm that was sounding before the restart resumes
+  # below this line, and tidying up must never be able to stop it.
   - action: script.guardian_reset_auth
+    continue_on_error: true
   # The major alarm handler drives its siren from a repeat-while loop, and a
   # restart kills the loop. Re-fire the event to re-arm it rather than trying to
   # rebuild the loop's state: the handler writes ALARM, sounds the siren and
@@ -3722,6 +4324,17 @@
         id: mfa_display_without_pending
       - condition: state
         entity_id: input_boolean.portal_mfa_pending
+        state: 'off'
+      # The MFA screen has two other owners. The doorbell-exit window shows it
+      # for as long as it waits for the phone PIN, ten minutes by default, and
+      # this called that impossible after two and reset it: the reply was then
+      # refused and the alarm an unanswered window ends in never came. An entry
+      # challenge shows it once the card is in, and may be set to run as long.
+      - condition: state
+        entity_id: input_boolean.guardian_doorbell_exit_pin
+        state: 'off'
+      - condition: state
+        entity_id: input_boolean.guardian_entry_challenge
         state: 'off'
     - condition: and
       conditions:
@@ -4168,6 +4781,41 @@
   - action: script.guardian_refresh_notify_target_options
   mode: queued
   max: 5
+# A phone that finishes registering while Home Assistant is running. See
+# script.guardian_connect_phones for why it would otherwise stay out of every
+# list until the next restart.
+- id: '1787318400013'
+  alias: 'Guardian: Connect New Phone'
+  description: >-
+    When Home Assistant gains a notify service for a phone, makes sure the phone
+    has its notify entity too, so it can be picked under Alerts go to. Does
+    nothing for a phone that already has one, which is every phone at a start.
+  triggers:
+  - trigger: event
+    event_type: service_registered
+    event_data:
+      domain: notify
+  conditions:
+  - condition: template
+    value_template: >-
+      {{ (trigger.event.data.service | default('', true) | string).startswith('mobile_app_') }}
+  actions:
+  # Let the registration this came from finish first.
+  - delay: 00:00:20
+  - action: script.guardian_connect_phones
+    continue_on_error: true
+    data:
+      phone: '{{ trigger.event.data.service }}'
+    response_variable: outcome
+  # THE RELOAD REGISTERS THE SAME SERVICE AGAIN. Staying busy, with mode: single,
+  # is what stops that from starting another reload.
+  - if:
+    - condition: template
+      value_template: '{{ (outcome.reloaded if outcome is defined and outcome else 0) | int(0) > 0 }}'
+    then:
+    - delay: 00:01:00
+  mode: single
+  max_exceeded: silent
 - id: '1786500000035'
   alias: 'Guardian: Persist RFID Notify Targets'
   description: >-
@@ -4204,6 +4852,11 @@
     - none
     - ''
   actions:
+  # Still true now, not only when this was queued. Link then unlink in quick
+  # succession and the queued run for the link landed after the unlink had
+  # cleared the mirror, so the next refresh re-linked the phone.
+  - condition: template
+    value_template: "{{ states(trigger.entity_id) == trigger.to_state.state }}"
   - action: input_text.set_value
     continue_on_error: true
     target:
@@ -4248,6 +4901,12 @@
     Mirrors input_select.guardian_lamp_target into input_text.guardian_lamp_saved.
     The select's YAML options are only none, so Home Assistant cannot restore a
     light that is not in that list. The input_text has no initial:, so it restores.
+    A none that Home Assistant put there itself is not mirrored. It does that
+    whenever the chosen light leaves the options list - a template reload, or a
+    lamp integration that is briefly gone - and mirroring it wiped the only copy
+    the restore could work from, so the lamp silently stopped being Guardian's
+    until somebody picked it again. The two are told apart by the options: a
+    person can only pick Not set from a list that still holds the old light.
   triggers:
   - trigger: state
     entity_id: input_select.guardian_lamp_target
@@ -4257,6 +4916,12 @@
     not_to:
     - unknown
     - unavailable
+  conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.to_state.state != 'none'
+         or (trigger.from_state is not none and trigger.from_state.state in
+             (trigger.to_state.attributes.options | default([], true) | list)) }}
   actions:
   - action: input_text.set_value
     continue_on_error: true
@@ -4279,6 +4944,13 @@
     Two minutes to push and five to alarm. A door genuinely propped open on a
     summer evening with the mode on WILL trip this - those two "for" values are
     the thing to raise if that becomes a nuisance.
+
+    Both clocks run from the door opening or from elevated mode coming on,
+    whichever is LATER, and a door that is already open when the mode comes on
+    is reported ten seconds in. They used to run from the opening alone: arming
+    with the door open for four minutes and fifty seconds sounded the siren ten
+    seconds later without a warning, and a door open for longer than five
+    minutes was never mentioned at all.
   # The reed. The portal firmware documents this the other way round from the
   # usual convention: the magnet halves meet when the door is CLOSED, so the
   # contact is on = OPEN. Everything downstream reads it that way.
@@ -4293,10 +4965,44 @@
     to: 'on'
     for: 00:05:00
     id: open_alarm
+  # The mode coming on with the door already open. Not from unknown: a restart or
+  # a template reload is not somebody arming the house, and the two clocks below
+  # still cover the door after one.
+  - trigger: state
+    entity_id: binary_sensor.guardian_elevated_mode
+    to: 'on'
+    not_from:
+    - unknown
+    - unavailable
+    for: 00:00:10
+    id: armed_open
+  - trigger: state
+    entity_id: binary_sensor.guardian_elevated_mode
+    to: 'on'
+    for: 00:02:00
+    id: armed_warn
+  - trigger: state
+    entity_id: binary_sensor.guardian_elevated_mode
+    to: 'on'
+    for: 00:05:00
+    id: armed_alarm
   conditions:
   - condition: state
     entity_id: binary_sensor.guardian_elevated_mode
     state: 'on'
+  - condition: state
+    entity_id: binary_sensor.guardian_interior_portal_door_contact
+    state: 'on'
+  # Whichever happened last owns the clock, so exactly one of the two sets of
+  # triggers acts on any one opening. Both entities are known to exist here: the
+  # two conditions above have just read them as on.
+  - condition: template
+    value_template: >-
+      {% set opened = as_timestamp(
+           states.binary_sensor.guardian_interior_portal_door_contact.last_changed, 0) %}
+      {% set armed = as_timestamp(
+           states.binary_sensor.guardian_elevated_mode.last_changed, 0) %}
+      {{ (trigger.id | string).startswith('armed') == (armed > opened) }}
   # A live challenge already owns this opening and is counting down to its own
   # alarm, with the portal, the lamp and the chirp all saying so. Pushing a
   # second, differently-worded warning about the same door in the middle of that
@@ -4309,7 +5015,31 @@
   - choose:
     - conditions:
       - condition: trigger
-        id: open_warn
+        id: armed_open
+      sequence:
+      - action: script.guardian_notify_broadcast
+        continue_on_error: true
+        data:
+          category: access
+          severity: urgent
+          title: '🚪 Guardian: the door is open'
+          message: >-
+            Super Surveillance has come on and the front door is standing open.
+            Close it within five minutes or it becomes a full alarm.
+          payload:
+            priority: high
+            ttl: 0
+    - conditions:
+      - condition: trigger
+        id:
+        - open_warn
+        - armed_warn
+      # An alarm already sounding needs no warning that one is on its way.
+      - condition: not
+        conditions:
+        - condition: state
+          entity_id: input_text.portal_display_state
+          state: ALARM
       sequence:
       - action: script.guardian_notify_broadcast
         continue_on_error: true
@@ -4318,14 +5048,18 @@
           severity: urgent
           title: '🚪 Guardian: door still open'
           message: >-
-            The front door has been open for two minutes and elevated mode is
-            on. It becomes a full alarm if it is still open in another three.
+            The front door has been open for two minutes
+            {{- ' since elevated mode came on' if trigger.id == 'armed_warn'
+               else ' and elevated mode is on' }}. It becomes a full alarm if it is
+            still open in another three.
           payload:
             priority: high
             ttl: 0
     - conditions:
       - condition: trigger
-        id: open_alarm
+        id:
+        - open_alarm
+        - armed_alarm
       sequence:
       - event: guardian.major_alarm
         event_data:
@@ -4337,8 +5071,8 @@
   # single is safe and no latch helper is needed, which is worth stating because
   # every other repeating alert in this file has one. A "for" state trigger fires
   # once per continuous period in the state, so neither of these can repeat
-  # without the door actually closing and reopening; the two thresholds are
-  # distinct trigger ids three minutes apart on the same period, and each run
+  # without the door actually closing and reopening, or the mode going off and on
+  # again; the thresholds are distinct trigger ids minutes apart, and each run
   # here completes instantly, so the first can never still be holding the slot
   # when the second arrives.
   mode: single
@@ -4421,7 +5155,7 @@
   # The trigger is an event type nothing emits. An automation needs a trigger to
   # load at all, and this is the cheapest one that can never fire: no state
   # subscription, no time pattern, no listener on a busy bus.
-  alias: Guardian - Automations Version 2.33.0
+  alias: Guardian - Automations Version 2.34.1
   description: >-
     Version marker for automations.yaml, read by sensor.guardian_version and
     script.guardian_selfcheck and shown on More -> Diagnostics. Never triggers
@@ -4464,6 +5198,17 @@
     topic: frigate/events
   - trigger: homeassistant
     event: start
+  # At most one write per half minute. Frigate publishes several event updates a
+  # second while anybody is in view, and each one became a state change that was
+  # recorded and pushed to every open dashboard. The two readers of this stamp
+  # ask whether it is under three and under fifteen minutes old. abs(), so a clock
+  # that jumped backwards cannot leave a stamp from the future unwritable.
+  conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.platform | default('') != 'mqtt'
+         or (as_timestamp(now()) - as_timestamp(
+             states('input_datetime.guardian_frigate_last_seen'), 0) | float(0)) | abs >= 30 }}
   actions:
   - action: input_datetime.set_datetime
     continue_on_error: true

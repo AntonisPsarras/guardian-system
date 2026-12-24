@@ -1,10 +1,19 @@
 #include "guardian_rfid.h"
+#include "crc_a.h"
 
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#include "esp_idf_version.h"
 #include "esp_random.h"
+// ESP-IDF 6 ships mbedTLS 4, which removed the mbedtls_md_hmac_* functions.
+// PSA Crypto replaces them, and IDF 6 initialises it before app_main.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#define GUARDIAN_HMAC_PSA
+#include "psa/crypto.h"
+#else
 #include "mbedtls/md.h"
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -17,7 +26,6 @@ static const char *const TAG = "guardian_rfid";
 // MFRC522 registers (datasheet addresses, not the SPI-shifted form).
 static const uint8_t REG_COMMAND = 0x01;
 static const uint8_t REG_COM_IRQ = 0x04;
-static const uint8_t REG_DIV_IRQ = 0x05;
 static const uint8_t REG_ERROR = 0x06;
 static const uint8_t REG_STATUS2 = 0x08;
 static const uint8_t REG_FIFO_DATA = 0x09;
@@ -31,10 +39,10 @@ static const uint8_t REG_RX_MODE = 0x13;
 static const uint8_t REG_TX_CONTROL = 0x14;
 static const uint8_t REG_TX_ASK = 0x15;
 static const uint8_t REG_RX_SEL = 0x17;
-static const uint8_t REG_CRC_H = 0x21;
-static const uint8_t REG_CRC_L = 0x22;
+static const uint8_t REG_RX_THRESHOLD = 0x18;
 static const uint8_t REG_MOD_WIDTH = 0x24;
 static const uint8_t REG_RF_CFG = 0x26;
+static const uint8_t REG_GSN = 0x27;
 static const uint8_t REG_CW_GSP = 0x28;
 static const uint8_t REG_T_MODE = 0x2A;
 static const uint8_t REG_T_PRESCALER = 0x2B;
@@ -43,7 +51,6 @@ static const uint8_t REG_T_RELOAD_L = 0x2D;
 static const uint8_t REG_VERSION = 0x37;
 
 static const uint8_t PCD_IDLE = 0x00;
-static const uint8_t PCD_CALC_CRC = 0x03;
 static const uint8_t PCD_TRANSCEIVE = 0x0C;
 static const uint8_t PCD_MF_AUTHENT = 0x0E;
 static const uint8_t PCD_SOFT_RESET = 0x0F;
@@ -76,23 +83,43 @@ static const uint8_t CLASSIC_TRANSPORT_KEY[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0
 // from the master key it would add nothing.
 static const uint8_t CLASSIC_ACCESS_BYTES[4] = {0xFF, 0x07, 0x80, 0x69};
 // Consecutive frame-level failures tolerated on one tag before the driver
-// stops retrying silently and reports a verdict.
+// stops retrying silently and reports a verdict - and the least time they must
+// span. Tries are cheap now that several fit in one poll; a person still needs
+// the same second to settle a key against the cover.
 static const uint8_t MAX_TRANSIENT_RETRIES = 3;
-// Polls a PICC may answer WUPA but fail SELECT before that is reported once.
+static const uint32_t LINK_GIVE_UP_MS = 1000;
+// The same pair for a PICC that answers WUPA and never completes SELECT.
 static const uint8_t SELECT_FAIL_REPORT_AT = 6;
-// Two misses (~500 ms doorbell / 1 s portal) is enough to fire on_tag_removed
-// and drop have_current_. The published-UID latch needs more: a HALT/WUPA
-// glitch of two misses used to look like a lift, then the still-present tag
-// was rotated a second time. Four misses (~1 s / 2 s) is still a short wait
-// after a real lift before a retap is a new presentation.
-static const uint8_t PRESENCE_DROP_MISSES = 2;
-static const uint8_t PUBLISHED_DROP_MISSES = 4;
+static const uint32_t SELECT_FAIL_REPORT_MS = 1250;
+// ATQA is complete within half a millisecond of WUPA and an accepted HLTA is
+// answered with silence, so neither is worth the 25 ms timer. Waiting it out on
+// every empty poll is what limited this reader to one try.
+static const uint8_t SHORT_WAIT_MS = 3;
+// Field on, then this long before the first WUPA. ISO 14443-3 asks for 5 ms;
+// some NTAG213 clones need more. Waited in the scheduler, not in delay(): the
+// portal shares its loop with a 20 ms motion sampler.
+static const uint32_t FIELD_SETTLE_MS = 10;
+// Card gone after presence_timeout. The published-UID latch needs twice that: a
+// HALT/WUPA glitch used to look like a lift, then the still-present tag was
+// rotated a second time.
+static const uint8_t MIN_DROP_MISSES = 2;
+// Resets of the PCD within ten minutes before the extra transmitter drive is
+// blamed for them and given up until the next boot.
+static const uint8_t MAX_PCD_RESETS = 3;
+static const uint32_t PCD_RESET_WINDOW_MS = 600000;
+static const char *const POLL_TIMER = "guardian_poll";
 // RFCfgReg: RxGain is bits 6:4, bits 3:0 are reserved and keep their reset
 // value. Reset is 0x48, i.e. RxGain 100 = 33 dB. CWGsPReg resets to 0x20.
 static const uint8_t RF_CFG_GAIN_MASK = 0x70;
 static const uint8_t RX_GAIN_RESET = 4;
 static const uint8_t CW_GSP_MASK = 0x3F;
 static const uint8_t CW_GSP_RESET = 0x20;
+// GsNReg: CWGsN in bits 7:4, ModGsN in bits 3:0. Resets to 0x88.
+static const uint8_t CW_GSN_MASK = 0xF0;
+static const uint8_t CW_GSN_RESET = 0x08;
+// RxThresholdReg: MinLevel in bits 7:4, the weakest signal the bit decoder will
+// look at, and CollLevel in bits 2:0. Resets to 0x84.
+static const uint8_t RX_THRESHOLD_RESET = 0x84;
 static const uint8_t RX_GAIN_DB[8] = {18, 23, 18, 23, 33, 38, 43, 48};
 
 static bool picc_ack_ok(const uint8_t *recv, uint8_t recv_len) {
@@ -155,6 +182,7 @@ void GuardianRfid::setup() {
     delay(10);
   }
   delay(50);
+  this->build_profiles_();
   this->pcd_init_();
   uint8_t ver = this->pcd_read_(REG_VERSION);
   ESP_LOGI(TAG, "MFRC522 version 0x%02X source=%s", ver, this->source_.c_str());
@@ -177,9 +205,9 @@ void GuardianRfid::setup() {
     return;
   }
   // At the reset values a PCD reset is invisible and costs nothing, so the
-  // portal (33 dB, CWGsP untouched) does no extra I2C on its shared IMU bus.
-  this->rf_check_ =
-      this->rx_gain_ != RX_GAIN_RESET || (this->has_cw_conductance_ && this->cw_conductance_ != CW_GSP_RESET);
+  // portal (33 dB, transmitter untouched) does no extra I2C on its shared IMU bus.
+  this->rf_check_ = this->rf_sweep_ || this->rx_gain_ != RX_GAIN_RESET || this->drive_p_() != CW_GSP_RESET ||
+                    this->drive_n_() != CW_GSN_RESET;
 }
 
 void GuardianRfid::dump_config() {
@@ -192,8 +220,13 @@ void GuardianRfid::dump_config() {
   uint8_t rf = this->pcd_read_(REG_RF_CFG);
   ESP_LOGCONFIG(TAG, "  RX gain: %u dB (RFCfgReg 0x%02X, configured %u dB)",
                 (unsigned) RX_GAIN_DB[(rf & RF_CFG_GAIN_MASK) >> 4], rf, (unsigned) RX_GAIN_DB[this->rx_gain_]);
-  ESP_LOGCONFIG(TAG, "  CW conductance: 0x%02X (%s)", this->pcd_read_(REG_CW_GSP),
-                this->has_cw_conductance_ ? "set" : "chip default");
+  ESP_LOGCONFIG(TAG, "  Transmitter drive: p=%u/63 n=%u/15%s", (unsigned) this->drive_p_(),
+                (unsigned) this->drive_n_(), this->drive_reduced_ ? " (REDUCED after PCD resets)" : "");
+  ESP_LOGCONFIG(TAG, "  Tries per poll: %u, receiver settings swept: %u, first try: %u dB / threshold 0x%02X",
+                (unsigned) this->attempts_, (unsigned) this->profile_count_,
+                (unsigned) RX_GAIN_DB[this->profiles_[this->best_profile_].gain],
+                this->profiles_[this->best_profile_].threshold);
+  ESP_LOGCONFIG(TAG, "  Presence timeout: %u ms", (unsigned) this->presence_timeout_ms_);
   ESP_LOGCONFIG(TAG, "  Since boot: %u WUPA answers, %u of them failed SELECT", (unsigned) this->wupa_answers_,
                 (unsigned) this->select_fails_since_boot_);
 }
@@ -264,45 +297,114 @@ void GuardianRfid::pcd_init_() {
   this->pcd_antenna_off_();
 }
 
+void GuardianRfid::write_masked_(uint8_t reg, uint8_t mask, uint8_t value) {
+  uint8_t old = this->pcd_read_(reg);
+  uint8_t want = (uint8_t) ((old & ~mask) | (value & mask));
+  if (old != want)
+    this->pcd_write_(reg, want);
+}
+
+uint8_t GuardianRfid::drive_p_() const {
+  return this->has_cw_conductance_ && !this->drive_reduced_ ? this->cw_conductance_ : CW_GSP_RESET;
+}
+
+uint8_t GuardianRfid::drive_n_() const {
+  return this->has_cw_n_conductance_ && !this->drive_reduced_ ? this->cw_n_conductance_ : CW_GSN_RESET;
+}
+
 void GuardianRfid::pcd_apply_rf_() {
-  uint8_t rf = this->pcd_read_(REG_RF_CFG);
-  uint8_t want = (uint8_t) ((rf & ~RF_CFG_GAIN_MASK) | (this->rx_gain_ << 4));
-  if (rf != want)
-    this->pcd_write_(REG_RF_CFG, want);
-  if (this->has_cw_conductance_) {
-    uint8_t cw = this->pcd_read_(REG_CW_GSP);
-    uint8_t want_cw = (uint8_t) ((cw & ~CW_GSP_MASK) | this->cw_conductance_);
-    if (cw != want_cw)
-      this->pcd_write_(REG_CW_GSP, want_cw);
-  }
+  const RfProfile &p = this->profiles_[this->profile_];
+  this->write_masked_(REG_RF_CFG, RF_CFG_GAIN_MASK, (uint8_t) (p.gain << 4));
+  // Registers nobody configured are never written, so a reader without these
+  // options runs on exactly the values it always did.
+  if (this->rf_sweep_)
+    this->pcd_write_(REG_RX_THRESHOLD, p.threshold);
+  if (this->has_cw_conductance_)
+    this->write_masked_(REG_CW_GSP, CW_GSP_MASK, this->drive_p_());
+  if (this->has_cw_n_conductance_)
+    this->write_masked_(REG_GSN, CW_GSN_MASK, (uint8_t) (this->drive_n_() << 4));
 }
 
 bool GuardianRfid::rf_config_ok_() {
-  if (((this->pcd_read_(REG_RF_CFG) & RF_CFG_GAIN_MASK) >> 4) != this->rx_gain_)
+  const RfProfile &p = this->profiles_[this->profile_];
+  if (((this->pcd_read_(REG_RF_CFG) & RF_CFG_GAIN_MASK) >> 4) != p.gain)
     return false;
-  if (this->has_cw_conductance_ && (this->pcd_read_(REG_CW_GSP) & CW_GSP_MASK) != this->cw_conductance_)
+  if (this->rf_sweep_ && this->pcd_read_(REG_RX_THRESHOLD) != p.threshold)
+    return false;
+  if (this->has_cw_conductance_ && (this->pcd_read_(REG_CW_GSP) & CW_GSP_MASK) != this->drive_p_())
+    return false;
+  if (this->has_cw_n_conductance_ && (this->pcd_read_(REG_GSN) >> 4) != this->drive_n_())
     return false;
   return true;
 }
 
-bool GuardianRfid::pcd_crc_(const uint8_t *data, uint8_t len, uint8_t *out2) {
-  this->pcd_write_(REG_COMMAND, PCD_IDLE);
-  this->pcd_write_(REG_DIV_IRQ, 0x04);
-  this->pcd_write_(REG_FIFO_LEVEL, 0x80);
-  this->pcd_write_(REG_FIFO_DATA, data, len);
-  this->pcd_write_(REG_COMMAND, PCD_CALC_CRC);
-  uint32_t start = millis();
-  while ((uint32_t) (millis() - start) < 30) {
-    if (this->pcd_read_(REG_DIV_IRQ) & 0x04) {
-      this->pcd_write_(REG_COMMAND, PCD_IDLE);
-      out2[0] = this->pcd_read_(REG_CRC_L);
-      out2[1] = this->pcd_read_(REG_CRC_H);
-      return true;
-    }
-    delay(1);
+// The first entry is what the YAML asks for. The others exist because there is
+// no one right receiver setting for a card at the edge of the field: maximum
+// gain also amplifies the noise, and a lower decoder threshold hears a fainter
+// card and more of that noise with it. Which one wins depends on the card, the
+// cover and where on it the key is held, so try them and keep what works.
+void GuardianRfid::build_profiles_() {
+  static const RfProfile kSweep[6] = {{7, 0x84}, {7, 0x54}, {6, 0x84}, {6, 0x54}, {5, 0x84}, {4, 0x84}};
+  this->profiles_[0] = {this->rx_gain_, RX_THRESHOLD_RESET};
+  this->profile_count_ = 1;
+  this->profile_ = this->best_profile_ = this->sweep_cursor_ = 0;
+  if (!this->rf_sweep_)
+    return;
+  for (const RfProfile &p : kSweep) {
+    if (p.gain != this->rx_gain_ || p.threshold != RX_THRESHOLD_RESET)
+      this->profiles_[this->profile_count_++] = p;
   }
-  this->pcd_write_(REG_COMMAND, PCD_IDLE);
-  return false;
+  // Saved as the setting itself, not its position, so changing the list above
+  // cannot turn an old choice into a different one.
+  this->profile_pref_ = global_preferences->make_preference<RfProfile>(fnv1_hash("guardian_rfid_rx_" + this->source_));
+  RfProfile saved{};
+  if (!this->profile_pref_.load(&saved))
+    return;
+  for (uint8_t i = 0; i < this->profile_count_; i++) {
+    if (this->profiles_[i].gain == saved.gain && this->profiles_[i].threshold == saved.threshold)
+      this->profile_ = this->best_profile_ = i;
+  }
+}
+
+void GuardianRfid::use_profile_(uint8_t index) {
+  if (index == this->profile_ || index >= this->profile_count_)
+    return;
+  this->profile_ = index;
+  const RfProfile &p = this->profiles_[index];
+  this->write_masked_(REG_RF_CFG, RF_CFG_GAIN_MASK, (uint8_t) (p.gain << 4));
+  this->pcd_write_(REG_RX_THRESHOLD, p.threshold);
+}
+
+// Every setting except the current favourite, in turn, carrying on across polls.
+uint8_t GuardianRfid::next_profile_() {
+  if (this->profile_count_ < 2)
+    return this->best_profile_;
+  do {
+    this->sweep_cursor_ = (uint8_t) ((this->sweep_cursor_ + 1) % this->profile_count_);
+  } while (this->sweep_cursor_ == this->best_profile_);
+  return this->sweep_cursor_;
+}
+
+void GuardianRfid::note_pcd_reset_() {
+  const uint32_t now = millis();
+  if (this->pcd_resets_ == 0 || (uint32_t) (now - this->pcd_reset_ms_) > PCD_RESET_WINDOW_MS) {
+    this->pcd_resets_ = 0;
+    this->pcd_reset_ms_ = now;
+  }
+  this->pcd_resets_++;
+  if (this->pcd_resets_ < MAX_PCD_RESETS || this->drive_reduced_ ||
+      (!this->has_cw_conductance_ && !this->has_cw_n_conductance_))
+    return;
+  // Three resets in ten minutes is a rail that cannot carry the extra field.
+  // A reader that works at normal range beats one that keeps restarting.
+  this->drive_reduced_ = true;
+  ESP_LOGW(TAG, "RFID PCD reset %u times, transmitter drive back to the chip default until reboot source=%s",
+           (unsigned) this->pcd_resets_, this->source_.c_str());
+}
+
+bool GuardianRfid::pcd_crc_(const uint8_t *data, uint8_t len, uint8_t *out2) {
+  crc_a(data, len, out2);
+  return true;
 }
 
 bool GuardianRfid::check_crc_a_(const uint8_t *frame, uint8_t len) {
@@ -317,7 +419,8 @@ bool GuardianRfid::check_crc_a_(const uint8_t *frame, uint8_t len) {
 }
 
 GuardianRfid::Status GuardianRfid::pcd_transceive_(const uint8_t *send, uint8_t send_len, uint8_t *recv,
-                                                    uint8_t *recv_len, uint8_t tx_last_bits) {
+                                                    uint8_t *recv_len, uint8_t tx_last_bits,
+                                                    uint8_t max_wait_ms) {
   // Stock rc522 waits 1 ms between antenna-on and PCD commands; the same gap
   // covers ISO 14443 frame-delay before SELECT after REQA.
   delayMicroseconds(1000);
@@ -338,7 +441,7 @@ GuardianRfid::Status GuardianRfid::pcd_transceive_(const uint8_t *send, uint8_t 
     delay(1);
 
   uint8_t n = 0;
-  while ((uint32_t) (millis() - start) < 40) {
+  while ((uint32_t) (millis() - start) < max_wait_ms) {
     n = this->pcd_read_(REG_COM_IRQ);
     // RxIRq (0x20) / IdleIRq (0x10) win even if TimerIRq (0x01) is also set, but
     // only when the FIFO actually holds a frame. Checking the timer first dropped
@@ -401,6 +504,9 @@ GuardianRfid::Status GuardianRfid::pcd_transceive_(const uint8_t *send, uint8_t 
     delay(1);
   }
   this->pcd_write_(REG_COMMAND, PCD_IDLE);
+  // TStopNow. Leaving early means the 25 ms timer is still counting, and its
+  // interrupt would land in the next exchange as a timeout that never happened.
+  this->pcd_write_(REG_CONTROL, 0x80);
   ESP_LOGD(TAG, "RFID xfer cmd=0x%02X timeout(loop) irq=0x%02X", send[0], n);
   return ST_TIMEOUT;
 }
@@ -465,11 +571,19 @@ GuardianRfid::Status GuardianRfid::picc_request_a_() {
   uint8_t recv[2];
   uint8_t recv_len = 2;
   // WUPA is a 7-bit short frame. ATQA is 16 bits; a single noise byte is not a PICC.
-  Status st = this->pcd_transceive_(&cmd, 1, recv, &recv_len, 7);
+  Status st = this->pcd_transceive_(&cmd, 1, recv, &recv_len, 7, SHORT_WAIT_MS);
   if (st != ST_OK)
     return st;
   if (recv_len != 2)
     return ST_TIMEOUT;
+  // With the receiver opened up, two bytes of noise can turn up on their own.
+  // ISO 14443-3 fixes the shape of a real ATQA: exactly one of bits 1-5 set in
+  // the first byte, and nothing in the top half of the second.
+  if (this->rf_sweep_) {
+    uint8_t frame = (uint8_t) (recv[0] & 0x1F);
+    if (frame == 0 || (frame & (frame - 1)) != 0 || (recv[1] & 0xF0) != 0)
+      return ST_TIMEOUT;
+  }
   return ST_OK;
 }
 
@@ -541,7 +655,7 @@ GuardianRfid::Status GuardianRfid::picc_hlta_() {
     return ST_CRC;
   uint8_t recv[1];
   uint8_t recv_len = 0;
-  this->pcd_transceive_(cmd, 4, recv, &recv_len);
+  this->pcd_transceive_(cmd, 4, recv, &recv_len, 0, SHORT_WAIT_MS);
   return ST_OK;
 }
 
@@ -586,8 +700,21 @@ GuardianRfid::Status GuardianRfid::ntag_read_(uint8_t page, uint8_t *out16) {
   Status st = this->pcd_transceive_(cmd, 4, recv, &recv_len);
   if (st != ST_OK)
     return st;
-  if (recv_len == 1 && (recv[0] == 0x04 || recv[0] == 0x05))
-    return ST_NAK;
+  if (recv_len == 1) {
+    // Which 4-bit refusal a protected page gets is not something to depend on:
+    // the NTAG21x datasheet lists 0h as "invalid argument" and 4h as the
+    // password counter, and never says which of them AUTH0 produces. Only 4h and
+    // 5h used to count, so a tag that says 0h was a bad frame for ever and was
+    // never asked for its password. 0h is also what an empty byte looks like, so
+    // it has to have arrived as four bits.
+    if (recv[0] == 0x04 || (recv[0] == 0x05 && !this->picc_classic_))
+      return ST_NAK;
+    if (recv[0] == 0x00 && !this->picc_classic_ && (this->pcd_read_(REG_CONTROL) & 0x07) == 4)
+      return ST_NAK;
+    // 1h, and 5h from a MIFARE Classic, are the card reporting OUR frame as
+    // garbled. That is the link talking, not a refusal.
+    return ST_ERROR;
+  }
   if (recv_len < 16)
     return ST_ERROR;
   // 16 data bytes + CRC_A. Without this check a garbled read reached
@@ -630,11 +757,15 @@ GuardianRfid::Status GuardianRfid::ntag_pwd_auth_(const uint8_t pwd[4], uint8_t 
   Status st = this->pcd_transceive_(cmd, 7, recv, &recv_len);
   if (st != ST_OK)
     return st;
+  // 1h is the card reporting a parity or CRC error in what we sent. Every other
+  // single nibble is a wrong password.
   if (recv_len < 2)
-    return ST_NAK;
+    return recv[0] == 0x01 ? ST_CRC : ST_NAK;
   pack[0] = recv[0];
   pack[1] = recv[1];
-  return ST_OK;
+  // PACK comes with a CRC and nothing looked at it, so one garbled answer was
+  // "wrong password": a registered key reported as a foreign card.
+  return recv_len >= 4 && this->check_crc_a_(recv, 4) ? ST_OK : ST_CRC;
 }
 
 GuardianRfid::Status GuardianRfid::ntag_get_version_(uint8_t *out8) {
@@ -681,24 +812,49 @@ GuardianRfid::Status GuardianRfid::mifare_write_block_(uint8_t block, const uint
   return ST_OK;
 }
 
+// ESPHome's own hmac_sha256 component is not used here: it discards every
+// status code, and the callers below depend on a failure being reported.
 bool GuardianRfid::hmac_sha256_(const uint8_t *data, size_t len, uint8_t out32[32]) {
+  uint8_t mac[32];
+#ifdef GUARDIAN_HMAC_PSA
+  const psa_algorithm_t alg = PSA_ALG_HMAC(PSA_ALG_SHA_256);
+  psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attributes, PSA_KEY_TYPE_HMAC);
+  psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&attributes, alg);
+  mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+  psa_status_t status = psa_import_key(&attributes, this->master_key_, sizeof(this->master_key_), &key);
+  if (status != PSA_SUCCESS) {
+    ESP_LOGE(TAG, "HMAC key import failed (%d)", (int) status);
+    return false;
+  }
+  size_t mac_len = 0;
+  status = psa_mac_compute(key, alg, data, len, mac, sizeof(mac), &mac_len);
+  psa_destroy_key(key);
+  if (status != PSA_SUCCESS || mac_len != sizeof(mac)) {
+    ESP_LOGE(TAG, "HMAC failed (%d)", (int) status);
+    return false;
+  }
+#else
   mbedtls_md_context_t ctx;
   mbedtls_md_init(&ctx);
   const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  if (info == nullptr || mbedtls_md_setup(&ctx, info, 1) != 0) {
-    mbedtls_md_free(&ctx);
+  const bool ok = info != nullptr && mbedtls_md_setup(&ctx, info, 1) == 0 &&
+                  mbedtls_md_hmac_starts(&ctx, this->master_key_, sizeof(this->master_key_)) == 0 &&
+                  mbedtls_md_hmac_update(&ctx, data, len) == 0 && mbedtls_md_hmac_finish(&ctx, mac) == 0;
+  mbedtls_md_free(&ctx);
+  if (!ok) {
+    ESP_LOGE(TAG, "HMAC failed");
     return false;
   }
-  mbedtls_md_hmac_starts(&ctx, this->master_key_, 32);
-  mbedtls_md_hmac_update(&ctx, data, len);
-  mbedtls_md_hmac_finish(&ctx, out32);
-  mbedtls_md_free(&ctx);
+#endif
+  memcpy(out32, mac, sizeof(mac));
   return true;
 }
 
 // Every derivation below is UID-bound, and every one of them can FAIL.
 //
-// hmac_sha256_ returns false when mbedtls cannot allocate its context, and its
+// hmac_sha256_ returns false when the crypto library reports any error, and its
 // out32 is then never written. All five call sites used to discard that,
 // memcpy'ing uninitialised stack into a password, a Crypto1 key or a MAC. For
 // verification that is merely fail-closed - garbage never equals the card's MAC
@@ -1201,8 +1357,13 @@ bool GuardianRfid::authenticate_ntag_(Status *st) {
              this->source_.c_str());
     return false;
   }
+  got[0] = (uint8_t) ~pack[0];  // so that no answer can never be a match
+  got[1] = (uint8_t) ~pack[1];
   *st = this->ntag_pwd_auth_(pwd, got);
-  if (*st != ST_OK)
+  // The right PACK with a damaged checksum is still the right PACK; the payload
+  // behind it is verified on its own. The wrong one with a damaged checksum
+  // stays ST_CRC, which callers retry.
+  if (*st != ST_OK && *st != ST_CRC)
     return false;
   // Constant-time, for the same reason as verify_mac_. PACK is only 16 bits and
   // a failure here yields no access, so the leak is worth little - but it costs
@@ -1217,7 +1378,8 @@ bool GuardianRfid::enrollment_on_() const {
 bool GuardianRfid::transient_(const char *what, Status st) {
   if (st != ST_TIMEOUT && st != ST_CRC && st != ST_COLLISION && st != ST_ERROR)
     return false;
-  if (this->transient_retries_ >= MAX_TRANSIENT_RETRIES)
+  if (this->transient_retries_ >= MAX_TRANSIENT_RETRIES &&
+      (uint32_t) (millis() - this->first_transient_ms_) >= LINK_GIVE_UP_MS)
     return false;  // Budget spent: let the caller report a verdict rather than spin.
   this->link_error_ = true;
   ESP_LOGD(TAG, "RFID %s transient status=%s attempt=%u source=%s", what, this->status_name_(st),
@@ -1621,6 +1783,12 @@ void GuardianRfid::handle_selected_(uint8_t sak) {
       // link problem, not a verdict about the card. Retry it silently.
       if (ast != ST_NAK && this->transient_("classic auth", ast))
         return;
+      // A Classic card does not say no. It goes quiet, and so does one whose
+      // answer was lost, so on a weak link "every key rejected" is also what a
+      // registered key looks like. A reader set up for a weak link makes the
+      // card fail for the whole retry budget before calling it foreign.
+      if (ast == ST_NAK && this->attempts_ > 1 && this->transient_("classic auth unconfirmed", ST_TIMEOUT))
+        return;
       // Still a link problem once the budget is spent - not "this card is not
       // ours". It used to fall through to unsupported_tag.
       if (ast != ST_NAK) {
@@ -1682,6 +1850,11 @@ void GuardianRfid::handle_selected_(uint8_t sak) {
   if (rst == ST_NAK) {
     Status ast = ST_UNSUPPORTED;
     authed = this->authenticate_ntag_(&ast);
+    // A tag that refuses a command leaves ACTIVE as it does so (ISO 14443-3), and
+    // one that has cannot hear PWD_AUTH. Select it again and ask once more. Twice,
+    // because the first WUPA only knocks a still-ACTIVE tag back to IDLE.
+    if (!authed && frame_error_(ast) && (this->reselect_() || this->reselect_()))
+      authed = this->authenticate_ntag_(&ast);
     if (authed) {
       rst = this->read_payload_(pages);
     } else if (frame_error_(ast)) {
@@ -1741,38 +1914,106 @@ void GuardianRfid::update() {
   this->pcd_write_(REG_TX_MODE, 0x00);
   this->pcd_write_(REG_RX_MODE, 0x08);  // keep RxNoErr; 0x00 would undo pcd_init_()
   this->pcd_write_(REG_MOD_WIDTH, 0x26);
-  // Nothing else in this driver writes RFCfgReg/CWGsPReg, so a value that has
+  // Nothing else in this driver writes these registers, so a value that has
   // gone back is the PCD resetting under us (a sag on its supply). That reset
   // also took RxSelReg, TxASKReg and the timer, so re-run all of pcd_init_
-  // rather than putting back the gain alone.
+  // rather than putting back the RF settings alone.
   if (this->rf_check_ && !this->rf_config_ok_()) {
     ESP_LOGW(TAG, "RFID PCD lost its RF configuration source=%s, re-initialising", this->source_.c_str());
+    this->note_pcd_reset_();
     this->pcd_init_();
   }
 
   this->pcd_antenna_on_();
-  // ISO 14443: unmodulated field >= 10 ms after PICC power-up before WUPA.
-  // Stock rc522 hid this: it started REQA and returned to loop() (IMU 20 ms)
-  // before reading IRQ. This driver asked in the same call 1 ms after field-on;
-  // NTAG213 never answered, so there was no INFO scan line and no HA event.
-  // Bumped past the 5 ms ISO floor: some NTAG213 clones need more headroom.
-  delay(10);
-  Status st = this->picc_request_a_();
-  // DEBUG on purpose: idle polls (no card) stay quiet at INFO. A miss while a
-  // UID is held is logged below so a double-scan is visible.
-  ESP_LOGD(TAG, "RFID WUPA source=%s status=%d", this->source_.c_str(), (int) st);
-  if (st != ST_OK) {
+  // ISO 14443: unmodulated field after PICC power-up before WUPA. Asking 1 ms
+  // after field-on is why NTAG213 once never answered at all.
+  this->set_timeout(POLL_TIMER, FIELD_SETTLE_MS, [this]() {
+    if (this->range_active_) {
+      this->range_poll_();
+    } else {
+      this->poll_();
+    }
+  });
+}
+
+GuardianRfid::Status GuardianRfid::find_card_(uint8_t *sak, bool *answered) {
+  *answered = false;
+  Status last = ST_TIMEOUT;
+  uint8_t failed_here = 0;
+  bool was_ready = false;
+  for (uint8_t attempt = 0; attempt < this->attempts_; attempt++) {
+    // What worked last time first, then one of the others per try.
+    this->use_profile_(attempt == 0 ? this->best_profile_ : this->next_profile_());
+    Status st = this->picc_request_a_();
+    // A card abandoned part-way through SELECT is in READY, where WUPA is an
+    // error: it drops back to IDLE without a word and answers the NEXT one.
+    if (st != ST_OK && was_ready)
+      st = this->picc_request_a_();
+    was_ready = false;
+    ESP_LOGD(TAG, "RFID WUPA source=%s status=%d", this->source_.c_str(), (int) st);
+    if (st != ST_OK)
+      continue;
+    *answered = true;
+    this->wupa_answers_++;
+    last = this->picc_select_(sak);
+    if (last == ST_OK && this->uid_len_ != 0) {
+      this->best_profile_ = this->profile_;
+      return ST_OK;
+    }
+    if (last == ST_OK)
+      last = ST_ERROR;
+    was_ready = true;
+    failed_here++;
+    if (this->select_fails_ == 0)
+      this->first_select_fail_ms_ = millis();
+    if (this->select_fails_ < 0xFF)
+      this->select_fails_++;
+    this->select_fails_since_boot_++;
+  }
+  // The first poll of a streak, then once every two seconds: this log goes out
+  // over the same Wi-Fi link as the scan it is about.
+  if (failed_here > 0 && (this->select_fails_ == failed_here ||
+                          (uint32_t) (millis() - this->select_fail_log_ms_) >= 2000)) {
+    this->select_fail_log_ms_ = millis();
+    // A card that answers WUPA and then cannot be selected is the signature of
+    // a weak link: enough field to power it, not enough signal back. The
+    // since-boot total makes a range problem visible without DEBUG.
+    ESP_LOGW(TAG,
+             "RFID PICC present but select failed source=%s status=%s uid_bytes=%u fails=%u total=%u of %u WUPA "
+             "answers since boot",
+             this->source_.c_str(), this->status_name_(last), (unsigned) this->uid_len_,
+             (unsigned) this->select_fails_, (unsigned) this->select_fails_since_boot_,
+             (unsigned) this->wupa_answers_);
+  }
+  return *answered ? last : ST_TIMEOUT;
+}
+
+void GuardianRfid::poll_() {
+  uint8_t sak = 0;
+  bool answered = false;
+  Status st = this->find_card_(&sak, &answered);
+  if (!answered) {
     this->pcd_stop_crypto1_();
     this->pcd_antenna_off_();
     this->select_fails_ = 0;
+    this->select_fail_reported_ = false;
     this->transient_retries_ = 0;
     if (this->have_current_ || this->scan_published_ || this->pending_retry_) {
-      this->presence_misses_++;
-      const bool dropping_current = this->have_current_ && this->presence_misses_ >= PRESENCE_DROP_MISSES;
-      const bool dropping_published = this->presence_misses_ >= PUBLISHED_DROP_MISSES;
-      ESP_LOGI(TAG, "RFID presence miss source=%s streak=%u uid_bytes=%u %s", this->source_.c_str(),
-               (unsigned) this->presence_misses_, (unsigned) this->current_uid_len_,
-               dropping_current ? "(removed)" : "(not removed)");
+      if (this->presence_misses_ < 0xFF)
+        this->presence_misses_++;
+      // Half a poll of slack: the poll that falls due exactly at the timeout
+      // must count, whichever side of it the scheduler landed on.
+      const uint32_t gone = (uint32_t) (millis() - this->last_seen_ms_) + this->get_update_interval() / 2;
+      const bool enough = this->presence_misses_ >= MIN_DROP_MISSES;
+      const bool dropping_current = this->have_current_ && enough && gone >= this->presence_timeout_ms_;
+      const bool dropping_published = enough && gone >= 2 * this->presence_timeout_ms_;
+      // First miss and the drop only. At eight polls a second the ones between
+      // are noise on a link that also carries the door events.
+      if (this->presence_misses_ == 1 || dropping_current) {
+        ESP_LOGI(TAG, "RFID presence miss source=%s streak=%u uid_bytes=%u %s", this->source_.c_str(),
+                 (unsigned) this->presence_misses_, (unsigned) this->current_uid_len_,
+                 dropping_current ? "(removed)" : "(not removed)");
+      }
       if (dropping_current) {
         // Terminal write_fail only when this presentation never published a
         // scan. Silent in-coil retries must not spam HA, but lifting the tag
@@ -1782,63 +2023,65 @@ void GuardianRfid::update() {
         this->have_current_ = false;
         this->pending_retry_ = false;
         this->current_uid_len_ = 0;
+        this->skip_logged_ = false;
         for (auto &cb : this->removed_callbacks_)
           cb();
       }
       if (dropping_published) {
         this->clear_published_uid_();
         this->presence_misses_ = 0;
+        this->skip_logged_ = false;
       }
     }
     return;
   }
 
   this->presence_misses_ = 0;
-  this->wupa_answers_++;
+  this->last_seen_ms_ = millis();
 
-  uint8_t sak = 0;
-  st = this->picc_select_(&sak);
-  if (st != ST_OK || this->uid_len_ == 0) {
-    if (this->select_fails_ < 0xFF)
-      this->select_fails_++;
-    this->select_fails_since_boot_++;
-    // A card that answers WUPA and then cannot be selected is the signature of
-    // a weak link: enough field to power it, not enough signal back. The
-    // since-boot total makes a range problem visible without DEBUG.
-    ESP_LOGW(TAG,
-             "RFID PICC present but select failed source=%s status=%s uid_bytes=%u fails=%u total=%u of %u WUPA "
-             "answers since boot",
-             this->source_.c_str(), this->status_name_(st), (unsigned) this->uid_len_,
-             (unsigned) this->select_fails_, (unsigned) this->select_fails_since_boot_,
-             (unsigned) this->wupa_answers_);
+  if (st != ST_OK) {
     // A tag that answers WUPA but never yields a CRC-clean SELECT is one this
     // driver cannot identify. Say so once, then stay quiet until it leaves the
     // field, rather than retrying forever with nothing on the display.
     // read_fail, not unsupported_tag: the tag never identified itself, so this
     // says nothing about whether it is ours. A registered key held at the edge
     // of the field was reported as a foreign card here.
-    if (this->select_fails_ == SELECT_FAIL_REPORT_AT && !this->have_current_)
+    if (this->select_fails_ >= SELECT_FAIL_REPORT_AT && !this->select_fail_reported_ && !this->have_current_ &&
+        (uint32_t) (millis() - this->first_select_fail_ms_) >= SELECT_FAIL_REPORT_MS) {
+      this->select_fail_reported_ = true;
       this->fire_scan_("read_fail");
+    }
     this->pcd_stop_crypto1_();
     this->pcd_antenna_off_();
     return;
   }
   // A read that only worked after retries is a card at the edge of the field.
   if (this->select_fails_ > 0) {
-    ESP_LOGI(TAG, "RFID select succeeded after %u failed attempt(s) source=%s", (unsigned) this->select_fails_,
-             this->source_.c_str());
+    ESP_LOGI(TAG, "RFID select succeeded after %u failed attempt(s) source=%s gain=%u dB threshold=0x%02X",
+             (unsigned) this->select_fails_, this->source_.c_str(),
+             (unsigned) RX_GAIN_DB[this->profiles_[this->profile_].gain], this->profiles_[this->profile_].threshold);
   }
   this->select_fails_ = 0;
+  this->select_fail_reported_ = false;
 
   bool skip = (this->same_uid_(this->uid_, this->uid_len_) || this->same_published_uid_(this->uid_, this->uid_len_)) &&
               !this->pending_retry_;
   if (skip) {
-    ESP_LOGI(TAG, "RFID skip same UID source=%s uid_bytes=%u counter=%u skipped=true published=%s",
-             this->source_.c_str(), (unsigned) this->uid_len_, (unsigned) this->counter_,
-             this->scan_published_ ? "true" : "false");
+    if (!this->skip_logged_) {
+      this->skip_logged_ = true;
+      ESP_LOGI(TAG, "RFID skip same UID source=%s uid_bytes=%u counter=%u skipped=true published=%s",
+               this->source_.c_str(), (unsigned) this->uid_len_, (unsigned) this->counter_,
+               this->scan_published_ ? "true" : "false");
+    }
   } else {
-    this->handle_selected_(sak);
-    if (this->link_error_) {
+    // A garbled frame part-way is retried here, on the same powered card with
+    // the setting that just selected it, before the field is dropped. Bounded,
+    // and only on a reader that was given more than one try per poll.
+    const uint8_t retries_here = this->attempts_ > 1 ? 2 : 0;
+    for (uint8_t tries = 0;; tries++) {
+      this->handle_selected_(sak);
+      if (!this->link_error_)
+        break;
       // A garbled frame, not a verdict: handle_selected_ reported nothing.
       // Deliberately do NOT latch this UID, so the next poll re-reads the same
       // tag while it is still on the coil.
@@ -1850,9 +2093,17 @@ void GuardianRfid::update() {
       // verdict stuck until the tag was physically lifted off the antenna -
       // which is exactly what flipping it does.
       // No HLTA: the card's state is already uncertain and the next poll opens
-      // with WUPA, which wakes it from IDLE or HALT either way. Skipping it
-      // saves a 40 ms transceive timeout on every retry.
-      this->transient_retries_++;
+      // with WUPA, which wakes it from IDLE or HALT either way.
+      if (this->transient_retries_ == 0)
+        this->first_transient_ms_ = millis();
+      if (this->transient_retries_ < 0xFF)
+        this->transient_retries_++;
+      // Twice: the first WUPA only knocks an ACTIVE card back to IDLE.
+      if (tries < retries_here && (this->reselect_() || this->reselect_()))
+        continue;
+      // This setting selects the card but does not carry a whole exchange.
+      this->best_profile_ = this->next_profile_();
+      this->last_seen_ms_ = millis();
       this->pcd_stop_crypto1_();
       this->pcd_antenna_off_();
       return;
@@ -1861,11 +2112,135 @@ void GuardianRfid::update() {
     memcpy(this->current_uid_, this->uid_, this->uid_len_);
     this->current_uid_len_ = this->uid_len_;
     this->have_current_ = true;
+    this->last_seen_ms_ = millis();
   }
 
   this->picc_hlta_();
   this->pcd_stop_crypto1_();
   this->pcd_antenna_off_();
+}
+
+void GuardianRfid::start_range_test(uint32_t duration_ms) {
+  if (this->is_failed())
+    return;
+  memset(this->range_tries_, 0, sizeof(this->range_tries_));
+  memset(this->range_hits_, 0, sizeof(this->range_hits_));
+  this->range_recent_ = 0;
+  this->range_recent_len_ = 0;
+  this->range_next_ = 0;
+  this->range_uid_len_ = 0;
+  this->range_end_ms_ = millis() + duration_ms;
+  this->range_stop_ = false;
+  this->range_active_ = true;
+  this->range_status_ = "Hold a key against the cover";
+  this->range_status_ms_ = millis();
+  ESP_LOGI(TAG, "RFID range test started source=%s, scans are ignored for %u s", this->source_.c_str(),
+           (unsigned) (duration_ms / 1000));
+}
+
+// Finished by the next poll rather than here, so it never runs in the middle of
+// an exchange with the card.
+void GuardianRfid::stop_range_test() {
+  if (this->range_active_)
+    this->range_stop_ = true;
+}
+
+uint8_t GuardianRfid::range_percent() const {
+  if (this->range_recent_len_ == 0)
+    return 0;
+  uint8_t hits = 0;
+  for (uint8_t i = 0; i < this->range_recent_len_; i++)
+    hits = (uint8_t) (hits + (uint8_t) ((this->range_recent_ >> i) & 1));
+  return (uint8_t) ((100u * hits) / this->range_recent_len_);
+}
+
+void GuardianRfid::range_poll_() {
+  static const uint8_t kWindow = 48;
+  bool was_ready = false;
+  for (uint8_t n = 0; n < this->attempts_; n++) {
+    // Every setting gets the same number of tries, interleaved, so moving the
+    // key about favours none of them.
+    this->range_next_ = (uint8_t) ((this->range_next_ + 1) % this->profile_count_);
+    this->use_profile_(this->range_next_);
+    Status st = this->picc_request_a_();
+    if (st != ST_OK && was_ready)
+      st = this->picc_request_a_();
+    was_ready = false;
+    bool hit = false;
+    if (st == ST_OK) {
+      uint8_t sak = 0;
+      hit = this->picc_select_(&sak) == ST_OK && this->uid_len_ != 0;
+      was_ready = !hit;
+    }
+    if (hit) {
+      memcpy(this->range_uid_, this->uid_, this->uid_len_);
+      this->range_uid_len_ = this->uid_len_;
+      this->last_seen_ms_ = millis();
+      this->picc_hlta_();
+    }
+    this->range_tries_[this->profile_]++;
+    if (hit)
+      this->range_hits_[this->profile_]++;
+    this->range_recent_ = (this->range_recent_ << 1) | (hit ? 1 : 0);
+    if (this->range_recent_len_ < kWindow)
+      this->range_recent_len_++;
+  }
+  this->pcd_antenna_off_();
+
+  const uint32_t now = millis();
+  if (this->range_stop_ || (int32_t) (now - this->range_end_ms_) >= 0) {
+    this->finish_range_test_();
+    return;
+  }
+  if ((uint32_t) (now - this->range_status_ms_) < 1000)
+    return;
+  this->range_status_ms_ = now;
+  const uint8_t pct = this->range_percent();
+  const char *word = pct >= 70 ? "Strong" : pct >= 35 ? "Good" : pct > 0 ? "Weak" : "No key here";
+  char line[48];
+  if (pct > 0) {
+    snprintf(line, sizeof(line), "%s (%u%%)", word, (unsigned) pct);
+  } else {
+    snprintf(line, sizeof(line), "%s", word);
+  }
+  this->range_status_ = line;
+}
+
+void GuardianRfid::finish_range_test_() {
+  this->range_active_ = false;
+  this->range_stop_ = false;
+  uint32_t hits = 0;
+  uint8_t best = 0;
+  for (uint8_t i = 0; i < this->profile_count_; i++) {
+    hits += this->range_hits_[i];
+    if (this->range_hits_[i] > this->range_hits_[best])
+      best = i;
+    ESP_LOGI(TAG, "RFID range test gain=%u dB threshold=0x%02X read %u of %u", (unsigned) RX_GAIN_DB[this->profiles_[i].gain],
+             this->profiles_[i].threshold, (unsigned) this->range_hits_[i], (unsigned) this->range_tries_[i]);
+  }
+  char line[64];
+  if (hits < 10) {
+    // Too little to choose on. Keep whatever was in use.
+    snprintf(line, sizeof(line), hits == 0 ? "Finished: no key was seen" : "Finished: too few reads to tune");
+  } else {
+    this->best_profile_ = best;
+    if (this->rf_sweep_) {
+      RfProfile chosen = this->profiles_[best];
+      this->profile_pref_.save(&chosen);
+    }
+    snprintf(line, sizeof(line), "Saved %u dB, read %u%% of tries", (unsigned) RX_GAIN_DB[this->profiles_[best].gain],
+             (unsigned) ((100u * this->range_hits_[best]) / this->range_tries_[best]));
+  }
+  this->range_status_ = line;
+  ESP_LOGI(TAG, "RFID range test ended source=%s: %s", this->source_.c_str(), line);
+  // The key is probably still against the cover. It has not been scanned, and
+  // the end of a test must not scan it: treat it as already read until lifted.
+  if (this->range_uid_len_ > 0) {
+    memcpy(this->uid_, this->range_uid_, this->range_uid_len_);
+    this->uid_len_ = this->range_uid_len_;
+    this->latch_published_uid_();
+    this->presence_misses_ = 0;
+  }
 }
 
 }  // namespace guardian_rfid

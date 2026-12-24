@@ -116,6 +116,7 @@
       <option value="opening">Door opening (live sensor values)</option>
       <option value="frigate">Frigate entities present</option>
       <option value="empty">Missing hardware (clone)</option>
+      <option value="phone-waiting">Phone signed in, not connected</option>
       <option value="lamp-night-dark">Lamp · night, measured dark (on_camera)</option>
       <option value="lamp-day-bright">Lamp · day, measured bright (off_camera)</option>
       <option value="lamp-hold-night">Lamp · night, in the gap (hold)</option>
@@ -252,29 +253,46 @@
         set('input_text.guardian_ha_admin_ids', data.admin_ids);
         set('input_text.guardian_ha_user_ids', data.user_ids);
       },
+      // Answers {ok, reason, live} exactly as script.guardian_slot_write does.
+      // Set window.guardianSlotFault to a reason ('unauthorized', 'not_saved',
+      // 'phone_not_registered', 'no_answer', ...) to see how the panel says it.
       guardian_slot_write: (states, data) => {
         const slot = String(data.slot || '').trim();
         const op = String(data.op || '').trim();
-        const raw = data.payload != null && String(data.payload) !== ''
-          ? String(data.payload)
-          : (data.value == null ? '' : String(data.value));
+        const raw = data.payload == null ? '' : String(data.payload);
+        const field = {
+          name: 'input_text.rfid_' + slot + '_name',
+          notify_level: 'input_select.rfid_' + slot + '_notify_level',
+          notify_mute: 'input_text.rfid_' + slot + '_notify_mute',
+          notify_target: 'input_select.rfid_' + slot + '_notify_target',
+          ha_user_id: 'input_text.rfid_' + slot + '_ha_user_id',
+          presence: 'input_select.rfid_' + slot,
+          policy: 'input_select.rfid_' + slot + '_policy',
+        }[op];
+        const live = () => (states[field] ? String(states[field].state) : '');
+        const fault = window.guardianSlotFault;
+        if (fault === 'no_answer') return {};
+        if (fault) return { ok: false, reason: fault, live: live() };
+        if (!/^[1-9]$/.test(slot)) return { ok: false, reason: 'invalid_slot', live: '' };
+        if (!field) return { ok: false, reason: 'unknown_op', live: '' };
         const set = (id, v) => { if (states[id]) { states[id].state = String(v); states[id].last_updated = nowIso(); } };
-        if (op === 'name') set('input_text.rfid_' + slot + '_name', raw.slice(0, 32));
-        if (op === 'notify_level') set('input_select.rfid_' + slot + '_notify_level', raw);
-        if (op === 'notify_mute') set('input_text.rfid_' + slot + '_notify_mute', raw);
-        if (op === 'notify_target') set('input_select.rfid_' + slot + '_notify_target', raw);
-        if (op === 'ha_user_id') {
-          if (raw) {
-            for (let i = 1; i <= 9; i += 1) {
-              if (String(i) === slot) continue;
-              const id = 'input_text.rfid_' + i + '_ha_user_id';
-              if (states[id] && String(states[id].state) === raw) set(id, '');
-            }
+        const want = op === 'name' ? raw.slice(0, 32).trim() : raw.trim();
+        if (field.indexOf('input_select.') === 0) {
+          const attrs = (states[field] && states[field].attributes) || {};
+          if ((attrs.options || []).indexOf(want) < 0) {
+            if (op !== 'notify_target') return { ok: false, reason: 'invalid_option', live: live() };
+            if (!states['notify.' + want]) return { ok: false, reason: 'phone_not_registered', live: live() };
+            attrs.options = (attrs.options || []).concat(want);
           }
-          set('input_text.rfid_' + slot + '_ha_user_id', raw);
         }
-        if (op === 'presence') set('input_select.rfid_' + slot, raw);
-        if (op === 'policy') set('input_select.rfid_' + slot + '_policy', raw);
+        if (op === 'ha_user_id' && want) {
+          for (let i = 1; i <= 9; i += 1) {
+            const id = 'input_text.rfid_' + i + '_ha_user_id';
+            if (String(i) !== slot && states[id] && String(states[id].state) === want) set(id, '');
+          }
+        }
+        set(field, want);
+        return { ok: live() === want, reason: live() === want ? 'saved' : 'not_saved', live: live() };
       },
       guardian_clear_rfid_slot: () => {},
     };
@@ -570,6 +588,16 @@
         s['sensor.guardian_interior_portal_door_vibration'] = ent('sensor.guardian_interior_portal_door_vibration', '1.4');
         s['input_text.guardian_last_door_summary'] = ent('input_text.guardian_last_door_summary', 'inside · 4s · 62°');
       }
+      // A phone Home Assistant knows and cannot send to: signed in, with a
+      // tracker, and no notify entity. Connect adds it. Set
+      // window.guardianPhoneFault to 'no_address', 'switched_off' or
+      // 'unauthorized' to see how the panel says each.
+      if (scene === 'phone-waiting') {
+        s['person.alex'] = ent('person.alex', 'home', { user_id: 'user-alex', device_trackers: ['device_tracker.phone_three'] });
+        s['device_tracker.phone_three'] = ent('device_tracker.phone_three', 'home', { friendly_name: "Alex's new phone" });
+        s['input_select.rfid_1_notify_target'] = ent('input_select.rfid_1_notify_target', 'none', { options: ['none', 'mobile_app_phone_one', 'mobile_app_phone_two'] });
+        s['input_text.rfid_1_ha_user_id'] = ent('input_text.rfid_1_ha_user_id', 'user-alex');
+      }
       if (scene === 'empty') {
         delete s['camera.tapo_c110'];
         delete s['camera.door_camera'];
@@ -761,6 +789,11 @@
           ? { id: 'user-admin', name: 'Owner', is_admin: true, is_owner: true }
           : { id: 'user-alex', name: 'Alex', is_admin: false, is_owner: false },
         states: applyScene(baseStates(), scene),
+        entities: Object.fromEntries([['phone_one', 'dev1'], ['phone_two', 'dev2'], ['phone_three', 'dev3']]
+          .flatMap(([n, d]) => [['device_tracker.' + n, d]].concat(d === 'dev3' ? [] : [['notify.mobile_app_' + n, d]]))
+          .filter(([, d]) => d !== 'dev3' || scene === 'phone-waiting')
+          .map(([id, d]) => [id, { entity_id: id, device_id: d, platform: 'mobile_app' }])),
+        devices: { dev1: { id: 'dev1', name: "Alex's phone" }, dev2: { id: 'dev2', name: "Sam's phone" }, dev3: { id: 'dev3', name: "Alex's new phone" } },
         themes: { darkMode: dark },
         locale: { time_format: '24' },
         panels: scene === 'frigate' ? { ccab4aaf_frigate: { title: 'Frigate' } } : {},
@@ -809,6 +842,25 @@
         callWS: async (msg) => {
           if (msg && msg.type === 'history/history_during_period') {
             return stubHistory(msg.start_time, msg.end_time);
+          }
+          if (msg && msg.type === 'call_service'
+              && msg.service === 'guardian_slot_write') {
+            console.info('[preview] slot write', JSON.stringify(msg.service_data));
+            const response = ssScripts.guardian_slot_write(panelEl.hass.states, msg.service_data || {});
+            panelEl.hass = panelEl.hass;
+            return { response };
+          }
+          if (msg && msg.type === 'call_service'
+              && msg.service === 'guardian_connect_phones') {
+            await new Promise((r) => setTimeout(r, 600));
+            const fault = window.guardianPhoneFault;
+            if (fault) return { response: { ok: false, reason: fault, reloaded: 0 } };
+            const h = panelEl.hass;
+            const id = 'notify.mobile_app_phone_three';
+            h.states[id] = ent(id, 'unknown', { friendly_name: "Alex's new phone" });
+            h.states['sensor.guardian_notify_targets_available'].state += ',mobile_app_phone_three';
+            panelEl.hass = { ...h, entities: { ...h.entities, [id]: { entity_id: id, device_id: 'dev3', platform: 'mobile_app' } } };
+            return { response: { ok: true, reason: 'connected', reloaded: 1 } };
           }
           if (msg && msg.type === 'call_service'
               && msg.service === 'guardian_notify_test') {
@@ -912,7 +964,7 @@
       mount();
     });
 
-    import('./guardian-panel.js?v=2.33.0').then(mount);
+    import('./guardian-panel.js?v=2.34.1').then(mount);
   </script>
 </body>
 </html>

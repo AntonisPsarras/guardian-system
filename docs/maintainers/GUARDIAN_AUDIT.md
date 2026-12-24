@@ -3193,3 +3193,184 @@ config dump. `cw_conductance` (CWGsPReg) exists, unset on both. Since-boot WUPA
 answers and SELECT failures are logged at WARN/INFO so a range problem shows
 without DEBUG.
 
+### 8.10 Fiftieth pass (key settings, doorbell reader, entry direction)
+
+Live reports: a phone that would not link, a doorbell that still missed keys, an
+inside/outside call that was sometimes wrong. Version **2.34.0**. The Home
+Assistant half was exercised on a real Home Assistant core (2026.12.3) with
+stubbed devices, the reader driver in a host simulator, and both firmwares were
+compiled. No hardware. Live checks are `DEPLOY.md` steps 357–376.
+
+#### F-74 — Every key setting was refused as "Invalid slot" — **BUG, the reported phone**
+
+Home Assistant renders templates to native types: `"1"` arrives as the integer
+1. `guardian_slot_write` tested `which not in ['1', ...]`, true for every slot,
+since 2.32.0. **Fixed:** `| string` on both comparisons. Preflight now finds any
+bare field or variable compared with a slot list.
+
+#### F-75 — The refusal was silent, and the panel wrote around it — **BUG, authorization bypass**
+
+`stop … error: true` is swallowed at the top level of a script called as a
+service, so the panel was told it had worked. For two of the settings it then
+wrote the helper directly, which hid F-74 and carried out writes the script had
+refused on permission grounds. **Fixed:** the script answers `{ok, reason,
+live}`, read back from the helper; the panel has no direct write to a key's
+helpers, and preflight forbids one. Two checks had *required* the bypass.
+
+#### F-76 — "Off" was the boolean false — **BUG**
+
+`options: [..., Off]` parses as `False`. The helper held "False" and the panel's
+Off button could only error. Preflight compared source text and passed it.
+**Fixed:** quoted; the check reads parsed YAML.
+
+#### F-77 — Lists past 255 characters read `unknown` — **BUG**
+
+The phone, light and tracker sensors kept the whole list in their state. One
+entry too many and all of them vanished; with the lights it cost Guardian its
+lamp. **Fixed:** whole names up to 255 in the state, everything in an attribute,
+and readers use the attribute.
+
+#### F-78 — One attempt per poll at the edge of the field — **HARDENING, the reported doorbell**
+
+See `DEPLOY.md` fiftieth pass §2. The portal's radio settings are unchanged.
+
+#### F-79 — Two of four NTAG refusals were not refusals — **BUG**
+
+A READ of a protected page is answered with a 4-bit NAK. The driver took only 4h
+and 5h as a refusal. The datasheet does not say which one
+a protected page returns, so the driver no longer depends on it: 0h, 4h and 5h
+lead to PWD_AUTH, 1h is a link error. A tag that leaves ACTIVE after refusing is
+selected again before PWD_AUTH. The CRC of the PWD_AUTH answer is now checked
+and a bad one is retried.
+
+#### F-80 — Direction: the first rule won — **DESIGN**
+
+Four ways to be wrong, each reproduced: a stuck handle (F-81); a handle used to
+*shut* the door read as having opened it; a portal reconnecting within the
+look-back read as a press; and a person let in after a doorbell scan recorded as
+an exit without one. **Fixed:** weighted evidence, one shared block in both
+readers of the event, and the score on every event. 34 scenarios, 23 right
+before and 34 after; none lost an alarm.
+
+#### F-81 — A handle off its rest could never find it again — **BUG, known since the forty-third pass**
+
+`at_rest` needed the reference it was meant to correct. **Fixed:** with the door
+shut, a minute without one sample differing from the last beyond sensor noise is
+rest, judged on differences and not on the learned zero. Home Assistant ignores
+a handle pressed for more than ten seconds, on any firmware.
+
+#### F-82 — A scan with no result was granted — **BUG, replay**
+
+`process_rfid_scan` applied the counter window only when `result` was set, for
+firmware from before the authenticator. An event with a known `card_id` and no
+result opened a passage and set the stored counter to any value, which also
+locked the real key out. It takes an event on Home Assistant's own bus, so a
+logged-in client; no reader sends one. **Fixed:** `NO_RESULT`, no passage, no
+counter write. STOLEN is still decided first. The legacy UID match is removed.
+
+#### F-83 — A push stood in front of a verdict and an alarm — **BUG**
+
+`guardian_notify_person` sends a plain message itself and waits. The copied-key
+branch called it before the screen and before the alarm raised when a copy
+answers a live challenge; `guardian_clear_entry_challenge` before GRANTED. With
+the internet down, ten seconds each. **Fixed:** `script.turn_on`. Preflight
+forbids it in the scan script.
+
+#### F-84 — The PIN could be replaced before the old one was typed — **HARDENING**
+
+`guardian_set_pin` accepted `guardian_pin_change_mode` alone. **Fixed:** it also
+needs the flow's `new` step, reached only after the current PIN. As the note in
+the script says, this is not a boundary against a logged-in client, which can
+write both helpers.
+
+#### F-85 — The lamp choice was erased by Home Assistant's own reset — **BUG**
+
+A template reload emptied the light list, Home Assistant reset the picker to
+`none`, and *Persist Lamp Target* saved that. The twin of the phone fix in the
+persist automation above it. **Fixed:** a `none` is saved only when a person
+picked it, and an unreadable list leaves the options alone.
+
+#### F-86 — The self-test's own fault missed its target — **TEST BUG**
+
+"DEPLOY.md quoting a fault count that cannot happen" replaced the first `37 of
+37`; the check reads the last. Two passes ended on 37, so the fault edited the
+older one and printed MISSED. **Fixed.**
+
+#### F-87 — The challenge tone played after the welcome — **BUG, reported**
+
+The supervisor's loop tested `guardian_entry_challenge`, delayed five seconds and
+pressed. **Fixed:** the wait ends with the flag, and the press tests it and the
+ALARM screen again. Preflight looks for the pattern in every loop.
+
+#### F-88 — One PIN, two clocks, the wrong one answered — **BUG, false alarm**
+
+A card recorded At home at the doorbell opened the ten-minute phone-PIN window.
+The door then opened and started a challenge. *Master PIN Entry Handler* gave the
+PIN to the first, with GRANTED and the welcome, and the challenge ran on to the
+siren. **Fixed** in three places: the scan is an exit only if the door was used
+in the last ten minutes; the supervisor takes a card read in the last minute as
+the card half of the challenge and ends the window; the PIN goes to the challenge
+first.
+
+#### F-89 — The same passage challenged twice — **BUG, false alarm**
+
+A door reopened a few seconds after an authenticated passage was a new
+intrusion, and after an exit nobody was left inside to answer. A second person
+tapping in was asked for the PIN again. **Fixed:** fifteen seconds from the door
+shutting, at most three minutes from the authentication, and not while another
+scan waits for its PIN. The branch sits after the instant siren, which preflight
+enforces. **The cost, accepted:** a stranger at the door within fifteen seconds
+of it shutting behind the resident is not challenged. A door that stays open is
+still *Door Left Open*'s.
+
+#### F-90 — Two cards, one PIN, one of them recorded — **BUG, presence**
+
+`pending_mfa_slot` holds one id, so the first of two people was left on the wrong
+side of the door. **Fixed:** `guardian_mfa_also`.
+
+#### F-91 — A watchdog ended the phone-PIN window — **BUG, lost alarm**
+
+*mfa_display_without_pending* took the MFA screen for a leftover after two
+minutes with no MFA pending. The doorbell-exit window owns the same screen for
+ten. It was cancelled, the reply refused, and its alarm never fired. **Fixed:**
+the watchdog asks for both other owners.
+
+#### F-92 — A door already open when elevated mode comes on — **GAP, now covered**
+
+*Door Left Open* timed the contact alone and read elevated mode when the time was
+up: arming late gave a siren without a warning, and past five minutes nothing at
+all. **Fixed**, at the household's request: the clock runs from whichever came
+last, with a push ten seconds after arming.
+
+#### Smaller
+
+"PIN changed" was cleared as it appeared; a portal light error could leave a
+verdict on the screen; tidying up after a restart could stop an interrupted alarm
+from resuming; the panel redrew on every state change in the house, and kept the
+old page under a new title when a text field held focus; Frigate's heartbeat was
+written several times a second; the welcome was pressed twice on the way out; the
+challenge push said "no card scan" when a card had been accepted.
+
+### 8.11 Fifty-first pass (a phone missing from the list)
+
+Live report: a phone that did not appear under *Alerts go to*. Version
+**2.34.1**. Exercised with the real `mobile_app` integration (2026.12.3), cloud
+and network stubbed. Live checks are `DEPLOY.md` steps 377–379.
+
+#### F-93 — A phone with a service and no entity was invisible — **BUG**
+
+`mobile_app` adds its notify entity in `async_setup_entry`, behind
+`supports_push()`. `update_registration` stores a push address that arrives later
+and reloads the legacy *service* only. Every Guardian list and the routing
+allow-list read `states.notify`. **Fixed:** `script.guardian_connect_phones`
+reloads the registration of a phone that has no notify entity, called by an
+automation on `service_registered` and by a button. Not fixed by listing the
+service instead: once the entity did appear, a broadcast would reach that phone
+twice. The automation's loop guard is `mode: single` held for a minute after a
+reload, because the reload registers the same service again.
+
+#### F-94 — The account's phone was looked up in data that is not sent — **BUG, dead since written**
+
+The panel read `data.user_id` from `config_entries/get`, whose answer carries no
+`data`. The hint naming a person's phone never showed. **Fixed:** the person
+entity's `user_id` and `device_trackers`, matched to the phone by device.

@@ -8,6 +8,7 @@
 #include "esphome/components/i2c/i2c.h"
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
+#include "esphome/core/preferences.h"
 
 namespace esphome {
 namespace guardian_rfid {
@@ -77,6 +78,28 @@ class GuardianRfid : public PollingComponent, public i2c::I2CDevice {
     this->cw_conductance_ = (uint8_t) (value & 0x3F);
     this->has_cw_conductance_ = true;
   }
+  // GsNReg CWGsN (0-15), the n-driver half of the same field strength.
+  void set_cw_n_conductance(uint8_t value) {
+    this->cw_n_conductance_ = (uint8_t) (value & 0x0F);
+    this->has_cw_n_conductance_ = true;
+  }
+  // WUPA + SELECT tries per poll with the field left on. 1 is the old behaviour.
+  void set_attempts(uint8_t n) { this->attempts_ = n < 1 ? 1 : n; }
+  // Try other receiver settings, not just rx_gain, until one reads the card.
+  void set_rf_sweep(bool on) { this->rf_sweep_ = on; }
+  void set_presence_timeout(uint32_t ms) { this->presence_timeout_ms_ = ms; }
+
+  // Range test. While it runs this reader does nothing else: it asks for a card
+  // over and over with every receiver setting, reports how often it is answered,
+  // and never publishes a scan. Whatever card it saw is treated as already
+  // scanned when it ends, so finishing a test cannot open anything.
+  void start_range_test(uint32_t duration_ms);
+  void stop_range_test();
+  bool range_test_active() const { return this->range_active_; }
+  // Percent of the most recent tries that read the card.
+  uint8_t range_percent() const;
+  // One line for a person holding a key against the cover.
+  const std::string &range_status() const { return this->range_status_; }
 
   void add_on_scan_callback(std::function<void()> &&f) { this->scan_callbacks_.push_back(std::move(f)); }
   void add_on_write_begin_callback(std::function<void()> &&f) {
@@ -123,16 +146,40 @@ class GuardianRfid : public PollingComponent, public i2c::I2CDevice {
   // Write the configured receiver gain (and CWGsP when set) without touching
   // RFCfgReg's reserved bits. Part of pcd_init_, so it follows every reset.
   void pcd_apply_rf_();
+  void write_masked_(uint8_t reg, uint8_t mask, uint8_t value);
+  // Transmitter drive in force: configured, or the chip's own after repeated
+  // resets showed the 3.3 V rail cannot carry the configured one.
+  uint8_t drive_p_() const;
+  uint8_t drive_n_() const;
+  void note_pcd_reset_();
   // True when the PCD still holds the RF configuration pcd_apply_rf_ wrote.
   bool rf_config_ok_();
   void pcd_stop_crypto1_();
+  // CRC_A in software (crc_a.h). Cannot fail; the bool is kept so every call
+  // site still reads as the check it is.
   bool pcd_crc_(const uint8_t *data, uint8_t len, uint8_t *out2);
   // RxCRCEn is off in RxModeReg (see pcd_init_), so the PCD does not check
   // CRC_A for us. Every response we act on has to be checked here instead.
   bool check_crc_a_(const uint8_t *frame, uint8_t len);
   Status pcd_transceive_(const uint8_t *send, uint8_t send_len, uint8_t *recv, uint8_t *recv_len,
-                         uint8_t tx_last_bits = 0);
+                         uint8_t tx_last_bits = 0, uint8_t max_wait_ms = 40);
   Status pcd_mf_authent_(uint8_t auth_cmd, uint8_t block, const uint8_t key[6]);
+
+  // One setting of the receiver. The transmitter is not swept: more field is
+  // never worse for a card that is short of it.
+  struct RfProfile {
+    uint8_t gain;       // RFCfgReg RxGain code
+    uint8_t threshold;  // RxThresholdReg
+  };
+  void build_profiles_();
+  void use_profile_(uint8_t index);
+  uint8_t next_profile_();
+  void poll_();
+  // Up to attempts_ rounds of WUPA + SELECT. *answered is true when a card
+  // answered WUPA at least once, whether or not it could then be selected.
+  Status find_card_(uint8_t *sak, bool *answered);
+  void range_poll_();
+  void finish_range_test_();
 
   Status picc_request_a_();
   Status picc_select_(uint8_t *sak);
@@ -144,7 +191,7 @@ class GuardianRfid : public PollingComponent, public i2c::I2CDevice {
   Status ntag_get_version_(uint8_t *out8);
   Status mifare_write_block_(uint8_t block, const uint8_t in16[16]);
 
-  // Every derivation can fail - mbedtls context allocation, or a UID outside
+  // Every derivation can fail - a crypto library error, or a UID outside
   // the 4..10 bytes ISO 14443-3 allows. On failure the output buffers are left
   // untouched rather than filled with uninitialised stack, and `*ok` / the
   // return value is false. Callers MUST check: on the verify path a bad
@@ -220,6 +267,21 @@ class GuardianRfid : public PollingComponent, public i2c::I2CDevice {
   uint8_t rx_gain_{4};
   uint8_t cw_conductance_{0};
   bool has_cw_conductance_{false};
+  uint8_t cw_n_conductance_{0};
+  bool has_cw_n_conductance_{false};
+  uint8_t attempts_{1};
+  bool rf_sweep_{false};
+  uint32_t presence_timeout_ms_{1000};
+  // profiles_[0] is the configured one. The rest are only used by rf_sweep.
+  RfProfile profiles_[7]{};
+  uint8_t profile_count_{1};
+  uint8_t profile_{0};       // in force now
+  uint8_t best_profile_{0};  // read a card last; the first try of every poll
+  uint8_t sweep_cursor_{0};
+  ESPPreferenceObject profile_pref_;
+  uint8_t pcd_resets_{0};
+  uint32_t pcd_reset_ms_{0};
+  bool drive_reduced_{false};
   // Set in setup() only when the configuration differs from the chip's reset
   // values AND it read back correctly at boot. Then a mismatch on a later poll
   // can only mean the PCD reset under us, and update() re-runs pcd_init_.
@@ -251,6 +313,11 @@ class GuardianRfid : public PollingComponent, public i2c::I2CDevice {
   uint8_t published_uid_len_{0};
   bool scan_published_{false};
   uint8_t presence_misses_{0};
+  // Presence is a duration, not a number of polls: a reader that polls four
+  // times as often must not decide four times as fast that a key was lifted,
+  // or a held key is scanned twice.
+  uint32_t last_seen_ms_{0};
+  bool skip_logged_{false};
   uint8_t storage_size_{0x0F};
   bool have_version_{false};
   bool picc_classic_{false};
@@ -265,11 +332,28 @@ class GuardianRfid : public PollingComponent, public i2c::I2CDevice {
   // reported, and this UID must not be latched.
   bool link_error_{false};
   uint8_t transient_retries_{0};
+  uint32_t first_transient_ms_{0};
   uint8_t select_fails_{0};
+  uint32_t first_select_fail_ms_{0};
+  bool select_fail_reported_{false};
+  uint32_t select_fail_log_ms_{0};
   // Range diagnostics only, since boot: polls where a PICC answered WUPA, and
   // how many of those then failed SELECT. Not the card's rolling counter.
   uint32_t wupa_answers_{0};
   uint32_t select_fails_since_boot_{0};
+
+  bool range_active_{false};
+  bool range_stop_{false};
+  uint32_t range_end_ms_{0};
+  uint32_t range_status_ms_{0};
+  uint16_t range_tries_[7]{0};
+  uint16_t range_hits_[7]{0};
+  uint64_t range_recent_{0};  // last tries, newest in bit 0
+  uint8_t range_recent_len_{0};
+  uint8_t range_next_{0};
+  uint8_t range_uid_[10]{0};
+  uint8_t range_uid_len_{0};
+  std::string range_status_{"Not running"};
 
   std::string result_;
   std::string card_id_hex_;

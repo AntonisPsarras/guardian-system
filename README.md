@@ -78,10 +78,13 @@ only way to run it is a real Home Assistant instance and real hardware.
   script. Cloned cards are caught by a rolling counter; keys reported
   stolen sound the siren on the tap.
 - **Passage windows.** A valid scan opens a timed grace period. Direction
-  is classified from the lever IMU, reader intent, and the door swing.
+  is scored from which reader was used, the lever IMU and the door swing;
+  camera, bell and phones can only break a tie. Every opening keeps its
+  score and reasons.
 - **Elevated mode** ("Super Surveillance"), on a switch or up to four
   schedules. An unauthenticated opening while elevated opens a timed
-  challenge — card *and* master PIN — before the alarm.
+  challenge — card *and* master PIN — before the alarm. A door left open,
+  or already open when the mode comes on, is reported and then alarms.
 - **Alerting per person.** Each key can link a phone. The alarm, a stolen
   card, and portal tamper are non-maskable.
 - **Watchdogs** on the portal, the doorbell, and the Frigate detection

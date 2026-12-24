@@ -210,19 +210,36 @@ binary_sensor:
             data:
               source: "doorbell"
 
-# 250ms rather than 1s: detection delay only, crypto still runs inside the
-# same tap. Outdoor taps were sluggish at a one-second poll.
+# THIS READER WORKS THROUGH ITS COVER, and the portal's does not. The module
+# sits recessed behind the button plate, so a key laid on top of the doorbell is
+# at the edge of the field: it is powered some of the time and heard some of the
+# time. Everything below is about giving that key more chances.
+#
+# Every option from attempts to presence_timeout defaults to the old behaviour
+# when it is left out, so removing those lines is how to go back.
 guardian_rfid:
   id: guardian_reader
   address: 0x28
-  update_interval: 250ms
+  # Twice as often as before, and each poll now tries five times where it tried
+  # once. The tries are short: a poll keeps the loop busy no longer than it did.
+  update_interval: 125ms
   source: doorbell
-  # The MFRC522's maximum receiver gain. This reader has to read through its
-  # assembled cover; it ran at the chip's reset 33 dB from the seventeenth pass
-  # on, like the portal still does. If an idle doorbell (no card) starts logging
-  # "PICC present but select failed", step down to 43dB. If a card at the cover
-  # never answers at all, the next lever is cw_conductance - see DEPLOY.md
-  # forty-ninth pass before reaching for it.
+  attempts: 5
+  # Gain is what lets the reader hear a card; it does nothing for a card that is
+  # not getting enough field to answer. These two are the field: both halves of
+  # the antenna driver, at the top of their range (chip defaults 32 and 8). If
+  # the 3.3 V rail cannot carry it the reader chip resets, which the driver
+  # notices; after three in ten minutes it goes back to the defaults and logs
+  # "transmitter drive back to the chip default". If you see that, remove them.
+  cw_conductance: 63
+  cw_n_conductance: 15
+  # No single receiver setting is right at the edge of the field, so walk
+  # through several and start with the one that read a card last. The range
+  # test (Doorbell Reader Range Test, below) picks the starting one properly.
+  rf_sweep: true
+  # As long as before in time, now that polls are more frequent.
+  presence_timeout: 500ms
+  # The MFRC522's maximum receiver gain, and the first setting the sweep tries.
   rx_gain: 48dB
   master_key: !secret guardian_rfid_mac_key
   enrollment: ha_enrollment_mode
@@ -299,7 +316,39 @@ sensor:
     update_interval: 60s
     entity_category: diagnostic
 
+# Sixty seconds of "is my key being read here?", for finding the spot on the
+# cover and the receiver setting that suit it. Turn it on, hold a key against the
+# doorbell, move it about and watch Doorbell Reader Signal. While it runs the
+# doorbell reader opens nothing and reports no scans, it switches itself off, and
+# the key used for the test has to be lifted before it can be scanned.
+switch:
+  - platform: template
+    name: "Doorbell Reader Range Test"
+    id: reader_range_test
+    icon: mdi:signal
+    entity_category: diagnostic
+    lambda: "return id(guardian_reader).range_test_active();"
+    turn_on_action:
+      - lambda: "id(guardian_reader).start_range_test(60000);"
+    turn_off_action:
+      - lambda: "id(guardian_reader).stop_range_test();"
+
 text_sensor:
+  - platform: template
+    name: "Doorbell Reader Signal"
+    id: reader_signal
+    icon: mdi:signal
+    entity_category: diagnostic
+    update_interval: 1s
+    # Only when it changes: this link also carries the door events.
+    lambda: |-
+      static std::string last;
+      const std::string &now = id(guardian_reader).range_status();
+      if (now == last)
+        return {};
+      last = now;
+      return now;
+
   - platform: wifi_info
     ip_address:
       name: "Doorbell IP Address"

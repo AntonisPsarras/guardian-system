@@ -492,6 +492,50 @@ input_text:
     name: Guardian Last Entry
     initial: none
     max: 64
+  # Epoch seconds of the last time an opening was accounted for with everything
+  # it needed: a completed passage, or an elevated challenge answered with card
+  # and PIN. The Elevated Opening Supervisor reads it with the next helper so the
+  # same door springing back off its latch, or opened again for the shopping, is
+  # not a new intrusion. Session state: nothing is in progress after a restart.
+  guardian_passage_ok_at:
+    name: Guardian Passage OK At
+    initial: none
+    max: 24
+  # Epoch seconds of the last time the door shut.
+  guardian_door_shut_at:
+    name: Guardian Door Shut At
+    initial: none
+    max: 24
+  # Other keys scanned for the same PIN, comma separated. pending_mfa_slot holds
+  # one, so two people arriving or leaving on one PIN left the first of them
+  # recorded on the wrong side of the door.
+  guardian_mfa_also:
+    name: Guardian MFA Also
+    initial: none
+    max: 32
+  # "<passage>|<reason>|<score>|<epoch seconds>|<evidence>" of the last door
+  # opening, written by Door Open Direction and by Late Resolve:
+  # "entry|recent_exterior_rfid|68|1766563200|doorbell scan +60; camera/bell/phone +8".
+  # A wrong "you left" is diagnosable from this line alone. No `initial:`, so it
+  # is still there the morning after a restart.
+  guardian_last_opening:
+    name: Guardian Last Opening
+    icon: mdi:door-open
+    max: 255
+  # "<start>|<end or 0>|<id>" of the last person on the door camera, epoch
+  # seconds, from Frigate. Circumstantial evidence for the direction score and
+  # nothing else reads it.
+  guardian_porch_person:
+    name: Guardian Porch Person
+    icon: mdi:cctv
+    initial: none
+    max: 64
+  # When the doorbell was last pressed. Same purpose.
+  guardian_last_bell:
+    name: Guardian Last Bell
+    icon: mdi:doorbell
+    initial: none
+    max: 40
   # One line per card scan, always written by process_rfid_scan:
   # "21:04:13 portal slot 2 ENTRY_DONE r=ok c=41 s=40 rot=1 win=1". Reader,
   # slot, verdict, the reader's result and counter, the counter Home Assistant
@@ -1099,6 +1143,15 @@ template:
           {% if is_state('binary_sensor.guardian_interior_portal_imu_healthy', 'on') %}
             {% set ns.f = ns.f + ['IMU'] %}
           {% endif %}
+          {# The handle has read "pressed" for two minutes with the door shut.
+             The portal re-learns a slipped rest position by itself after one,
+             so this is a handle something is hanging on, or a sensor that never
+             holds still. The direction score ignores it meanwhile. #}
+          {% set h = 'binary_sensor.guardian_interior_portal_handle_depressed' %}
+          {% if is_state(h, 'on') and is_state('binary_sensor.guardian_interior_portal_door_contact', 'off')
+                and (as_timestamp(now()) - as_timestamp(states[h].last_changed, 0)) > 120 %}
+            {% set ns.f = ns.f + ['HANDLE'] %}
+          {% endif %}
           {{ ns.f | join(',') }}
 
       # Doorbell link, formatted for the portal's diagnostics page: "OK -58",
@@ -1155,7 +1208,9 @@ template:
         icon: mdi:lightbulb
         state: >-
           {% set skip = ['none', '', 'unknown', 'unavailable'] %}
-          {% set avail = (states('sensor.guardian_lights_available') | string).split(',')
+          {% set all = state_attr('sensor.guardian_lights_available', 'lights') %}
+          {% set avail = (all | list) if all is not none else
+             (states('sensor.guardian_lights_available') | string).split(',')
              | map('trim') | reject('eq', '') | list %}
           {% set sel = states('input_select.guardian_lamp_target') | string | trim %}
           {% set saved = states('input_text.guardian_lamp_saved') | string | trim %}
@@ -1179,8 +1234,11 @@ template:
           {% if avail_raw in ['unknown', 'unavailable', ''] %}
             {{ items | join(',') }}
           {% else %}
-            {% set avail = avail_raw.split(',') | map('trim')
-               | reject('eq', '') | list %}
+            {# The attribute, not the state: the state stops at 255 characters,
+               and a phone past that point would stop counting as home. #}
+            {% set all = state_attr('sensor.guardian_presence_trackers_available', 'trackers') %}
+            {% set avail = (all | list) if all is not none else
+               avail_raw.split(',') | map('trim') | reject('eq', '') | list %}
             {{ items | select('in', avail) | list | join(',') }}
           {% endif %}
 
@@ -1502,11 +1560,54 @@ template:
               {% set ns.ids = ns.ids + [s.object_id] %}
             {% endif %}
           {% endfor %}
-          {{ ns.ids | unique | list | sort | join(',') }}
+          {# Whole ids, never past 255: an over-long state is rejected and
+             reads unknown, which hides every one of them, not just the last.
+             The complete list is the attribute; readers use that. #}
+          {% set cut = namespace(out='') %}
+          {% for i in ns.ids | unique | list | sort %}
+            {% set next = (cut.out ~ ',' ~ i) if cut.out else i %}
+            {% if next | length <= 255 %}{% set cut.out = next %}{% endif %}
+          {% endfor %}
+          {{ cut.out }}
         attributes:
+          lights: >-
+            {% set skip_suffixes = [
+              'guardian_interior_portal_portal_led',
+              'guardian_interior_portal_portal_backlight',
+              'smart_doorbell_doorbell_status_light'
+            ] %}
+            {% set ns = namespace(ids=[], skip=false) %}
+            {% for s in states.light %}
+              {% set ns.skip = false %}
+              {% for suf in skip_suffixes %}
+                {% if s.object_id.endswith(suf) %}
+                  {% set ns.skip = true %}
+                {% endif %}
+              {% endfor %}
+              {% if not ns.skip %}
+                {% set ns.ids = ns.ids + [s.object_id] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ids | unique | list | sort }}
           count: >-
-            {{ (this.state | string).split(',') | map('trim')
-               | reject('eq', '') | list | count }}
+            {% set skip_suffixes = [
+              'guardian_interior_portal_portal_led',
+              'guardian_interior_portal_portal_backlight',
+              'smart_doorbell_doorbell_status_light'
+            ] %}
+            {% set ns = namespace(ids=[], skip=false) %}
+            {% for s in states.light %}
+              {% set ns.skip = false %}
+              {% for suf in skip_suffixes %}
+                {% if s.object_id.endswith(suf) %}
+                  {% set ns.skip = true %}
+                {% endif %}
+              {% endfor %}
+              {% if not ns.skip %}
+                {% set ns.ids = ns.ids + [s.object_id] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ids | unique | list | count }}
       - name: Guardian Doorbell Entities
         unique_id: guardian_doorbell_entities
         icon: mdi:doorbell
@@ -1602,11 +1703,20 @@ template:
           {% for s in states.device_tracker %}
             {% set ns.ids = ns.ids + [s.entity_id] %}
           {% endfor %}
-          {{ ns.ids | unique | list | sort | join(',') }}
+          {# Whole ids, never past 255: an over-long state is rejected and
+             reads unknown, which hides every one of them, not just the last.
+             The complete list is the attribute; readers use that. #}
+          {% set cut = namespace(out='') %}
+          {% for i in ns.ids | unique | list | sort %}
+            {% set next = (cut.out ~ ',' ~ i) if cut.out else i %}
+            {% if next | length <= 255 %}{% set cut.out = next %}{% endif %}
+          {% endfor %}
+          {{ cut.out }}
         attributes:
+          trackers: >-
+            {{ states.device_tracker | map(attribute='entity_id') | unique | list | sort }}
           count: >-
-            {{ (this.state | string).split(',') | map('trim')
-               | reject('eq', '') | list | count }}
+            {{ states.device_tracker | map(attribute='entity_id') | unique | list | count }}
 
       # What version of Guardian's BACKEND is actually running on this box.
       #
@@ -1650,7 +1760,7 @@ template:
       - name: Guardian Version
         unique_id: guardian_version
         icon: mdi:tag-check-outline
-        state: '2.33.0'
+        state: '2.34.1'
         attributes:
           rfid_package: >-
             {% set v = states('sensor.guardian_rfid_version') %}
